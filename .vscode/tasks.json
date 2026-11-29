@@ -1,0 +1,57 @@
+{
+  // Ctrl+Shift+B 直接进入 dsh-mini 聊天界面（默认任务）
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "dsh-mini: 聊天 (preset=web)",
+      "type": "shell",
+      "command": "python",
+      "args": ["-m", "dsh_mini", "chat", "-p", "web"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "focus": true,
+        "clear": true
+      },
+      "problemMatcher": [],
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "dsh-mini: 聊天 (离线演示)",
+      "type": "shell",
+      "command": "python",
+      "args": ["-m", "dsh_mini", "chat", "-p", "web", "--offline"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true, "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "dsh-mini: 跑测试",
+      "type": "shell",
+      "command": "python",
+      "args": ["-m", "pytest", "-q"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false },
+      "problemMatcher": []
+    },
+    {
+      "label": "dsh-mini: 实验四链路自检",
+      "type": "shell",
+      "command": "python",
+      "args": ["scripts/demo_lab4.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "dsh-mini: 重新生成实验报告 docx",
+      "type": "shell",
+      "command": "python",
+      "args": ["scripts/md_to_docx.py", "docs/实验报告.md", "-o", "docs/实验报告-dsh-mini.docx"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false },
+      "problemMatcher": []
+    }
+  ]
+}

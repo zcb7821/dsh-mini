@@ -56,7 +56,10 @@ dsh-mini/
 │       └── web_fetch.py        # httpx + bs4 抓正文，按字符截断
 ├── scripts/                    # 演示 / 自检 / 截图脚本
 │   ├── demo_lab3.py            # 离线录制 TUI，导出 HTML/SVG 截图
-│   └── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
+│   ├── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
+│   └── md_to_docx.py           # 实验报告 Markdown → docx（封面 + 1×1 表格截图框）
+├── run-chat.cmd                # 双击启动聊天界面（桌面快捷方式指向它）
+├── docs/实验报告.md            # 实验报告源文件（docx 由上面脚本生成）
 └── tests/                      # 62 个用例，全部离线
 ```
 
@@ -104,8 +107,24 @@ dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
 python scripts/demo_lab4.py
 ```
 
+三种打开界面的方式（效果一样）：
+
+| 方式 | 操作 |
+| --- | --- |
+| 命令行 | `python -m dsh_mini chat -p web` |
+| 双击 | 仓库根目录的 `run-chat.cmd`（桌面已建同名快捷方式） |
+| VS Code | 打开本项目后按 `Ctrl+Shift+B`（默认任务，见 `.vscode/tasks.json`） |
+
 TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
 非交互终端（管道 / 无控制台）时自动退化成逐行读取，方便脚本化自检。
+
+实验报告源码在 `docs/实验报告.md`，改完重新生成 docx：
+
+```bash
+python scripts/md_to_docx.py docs/实验报告.md -o docs/实验报告-dsh-mini.docx
+```
+
+`![图 x 说明]()` 这种空路径会生成「此处插入截图」的 1×1 表格占位，贴图即可。
 
 ## 实验三：把内核拆成「插件 + 工具 + agent + 会话 + 提示词」
 
