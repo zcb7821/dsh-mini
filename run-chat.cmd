@@ -13,6 +13,9 @@ rem  4) never closes silently : every error pauses and logs to run-chat.log
 rem  extra args are passed to chat, e.g. :  run-chat.cmd -p research
 rem ===================================================================
 
+rem  make sure THIS folder is what runs, even if another copy is installed
+if exist "%~dp0src\dsh_mini\__init__.py" set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
+
 set "LOG=%~dp0run-chat.log"
 set "PY_EXE="
 set "PYTHONUTF8=1"
