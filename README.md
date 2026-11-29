@@ -113,12 +113,14 @@ python scripts/demo_lab4.py
 | 方式 | 操作 |
 | --- | --- |
 | 命令行 | `python -m dsh_mini chat -p web` |
-| 双击 | 仓库根目录的 `run-chat.cmd`（自动找 Python、首次自动装依赖） |
+| 双击 | 仓库根目录的 `run-chat.cmd`（自动找 Python、没有就提示一键装、首次自动装依赖） |
 | VS Code | 打开本项目后按 `Ctrl+Shift+B`（默认任务，见 `.vscode/tasks.json`） |
 
 **换了台电脑 / 从 GitHub 下载 ZIP 解压后**：右键「全部解压缩」到任意目录（路径别带中文和空格最省事），
-双击解压出来的 `dsh-mini-main` 文件夹里的 `run-chat.cmd` 即可 —— 它会自己找 Python、
-缺依赖时自动 `pip install -e .`，没有 key 就用离线模型。逐步说明见 [docs/使用指南.md](docs/使用指南.md)。
+双击解压出来的 `dsh-mini-main` 文件夹里的 `run-chat.cmd` 即可 —— 它会自己找 Python（`python` / `py -3` /
+`python3` / 常见安装目录），一个都没装时会问你要不要自动下载安装 3.12（装到当前用户，不需要管理员）；
+缺依赖时自动 `pip install -e .`；没有 key 就用离线模型。**任何一步失败窗口都会停住等你按键**，
+全过程记在同目录的 `run-chat.log` 里，出问题只看这个文件。逐步说明见 [docs/使用指南.md](docs/使用指南.md)。
 
 TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
 非交互终端（管道 / 无控制台）时自动退化成逐行读取，方便脚本化自检。
