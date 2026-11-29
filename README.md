@@ -118,10 +118,10 @@ python scripts/demo_lab4.py
 TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
 非交互终端（管道 / 无控制台）时自动退化成逐行读取，方便脚本化自检。
 
-实验报告源码在 `docs/实验报告.md`，改完重新生成 docx：
+实验报告源码在 `docs/实验报告.md`，改完重新生成 docx（成品放 D 盘，不占 C 盘空间）：
 
 ```bash
-python scripts/md_to_docx.py docs/实验报告.md -o docs/实验报告-dsh-mini.docx
+python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-实验报告-实验三、四.docx"
 ```
 
 `![图 x 说明]()` 这种空路径会生成「此处插入截图」的 1×1 表格占位，贴图即可。

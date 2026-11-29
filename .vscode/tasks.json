@@ -48,7 +48,7 @@
       "label": "dsh-mini: 重新生成实验报告 docx",
       "type": "shell",
       "command": "python",
-      "args": ["scripts/md_to_docx.py", "docs/实验报告.md", "-o", "docs/实验报告-dsh-mini.docx"],
+      "args": ["scripts/md_to_docx.py", "docs/实验报告.md", "-o", "D:/202408384242-张呈博-实验报告-实验三、四.docx"],
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "shared", "focus": false },
       "problemMatcher": []
