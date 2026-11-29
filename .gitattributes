@@ -1,0 +1,5 @@
+# Windows 批处理必须是 CRLF：GitHub 打包 ZIP 时若被规范化成 LF，
+# cmd.exe 会把 rem 注释、标签、括号块解析错乱（报 "'PY_EXE' 不是内部或外部命令" 然后闪退）。
+# -text = 关闭换行转换，提交什么字节，ZIP 里就是什么字节。
+*.cmd -text
+*.bat -text
