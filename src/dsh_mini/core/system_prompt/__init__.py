@@ -11,7 +11,7 @@ from typing import Sequence
 __all__ = ["DEFAULT_SYSTEM_PROMPT", "build_system_prompt"]
 
 DEFAULT_SYSTEM_PROMPT = (
-    "你是 dsh-mini，一个最小形态的插件式 agent（deepseek-harness 课程实验的实现）。\n"
+    "你是 dsh-mini，一个最小形态的插件式 agent（参考 deepseek-harness 的设计）。\n"
     "规则：\n"
     "1. 需要外部事实、时效信息或网页内容时，先调用工具，再基于工具结果作答，不要凭空编造。\n"
     "2. 工具失败时如实说明，可以换一个工具或调整参数重试一次。\n"

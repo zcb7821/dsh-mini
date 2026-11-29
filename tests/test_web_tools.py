@@ -1,4 +1,4 @@
-"""实验四：web_search / web_fetch 插件测试（全程不联网，用 httpx.MockTransport）。"""
+"""web_search / web_fetch 插件测试（全程不联网，用 httpx.MockTransport）。"""
 
 from __future__ import annotations
 

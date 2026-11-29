@@ -15,7 +15,7 @@ dsh 建立在 Cordis 之上，核心口号是 "everything is a plugin"。剥掉�
     插件管理器。负责：注册表、依赖检查、幂等装载（同名插件只装一次）、
     逆序卸载。preset 只是"按顺序把一串插件交给它"。
 
-这样设计的好处：实验四的 web_search / web_fetch 不需要改任何核心代码，
+这样设计的好处：web_search / web_fetch 这类联网能力不需要改任何核心代码，
 写成插件再用 preset 装配即可 —— 这正是 dsh 想表达的扩展方式。
 """
 

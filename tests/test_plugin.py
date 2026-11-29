@@ -1,4 +1,4 @@
-"""实验三：插件内核（Runtime / Context / Plugin）的单元测试。"""
+"""插件内核（Runtime / Context / Plugin）的单元测试。"""
 
 from __future__ import annotations
 

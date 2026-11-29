@@ -1,6 +1,6 @@
 """dsh-mini：最小形态的插件式 agent harness。
 
-本包是课程实验三 / 实验四的实现，结构对照 deepseek-harness (dsh) 的
+本包结构对照 deepseek-harness (dsh) 的
 "everything is a plugin" 设计：
 
 - :mod:`dsh_mini.plugin`   Context / Plugin / Runtime —— 插件内核

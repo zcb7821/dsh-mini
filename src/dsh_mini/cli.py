@@ -1,6 +1,6 @@
 """命令行入口（typer）。
 
-    dsh-mini chat     --preset web        # 进入命令行聊天（实验四主场景）
+    dsh-mini chat     --preset web        # 进入命令行聊天
     dsh-mini chat     --offline           # 无 API Key 时演示工具链路
     dsh-mini presets                      # 列出预设
     dsh-mini plugins                      # 列出插件目录
@@ -29,7 +29,7 @@ from .presets import get_preset, list_presets
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="dsh-mini —— 最小形态的插件式 agent（实验三 / 实验四）",
+    help="dsh-mini —— 最小形态的插件式 agent",
 )
 console = Console()
 

@@ -1,4 +1,4 @@
-"""实验三：agent 主循环与 session 的单元测试（全部使用脚本化假模型，无网络）。"""
+"""agent 主循环与 session 的单元测试（全部使用脚本化假模型，无网络）。"""
 
 from __future__ import annotations
 

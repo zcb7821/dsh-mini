@@ -36,7 +36,7 @@
       "problemMatcher": []
     },
     {
-      "label": "dsh-mini: 实验四链路自检",
+      "label": "dsh-mini: 联网链路自检",
       "type": "shell",
       "command": "python",
       "args": ["scripts/demo_lab4.py"],
@@ -45,10 +45,10 @@
       "problemMatcher": []
     },
     {
-      "label": "dsh-mini: 重新生成实验报告 docx",
+      "label": "dsh-mini: 重新生成报告 docx",
       "type": "shell",
       "command": "python",
-      "args": ["scripts/md_to_docx.py", "docs/实验报告.md", "-o", "D:/202408384242-张呈博-实验报告-实验三、四.docx"],
+      "args": ["scripts/md_to_docx.py", "docs/实验报告.md", "-o", "D:/202408384242-张呈博-实验报告.docx"],
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "shared", "focus": false },
       "problemMatcher": []

@@ -1,12 +1,12 @@
 # dsh-mini
 
-一个最小可用的**插件式 agent harness**（Python 版），课程实验三 / 实验四的交付物。
+一个最小可用的**插件式 agent harness**（Python 版）。
 
 它把 `deepseek-harness`（TypeScript + Cordis）的核心思想压缩成几百行 Python：
 **一切都是插件**，内核只提供「插件管理器 + 工具注册表 + agent 循环 + 会话管理」，
 能力（内置工具、联网搜索、网页抓取）全部以插件形式接入，用 preset 组合。
 
-实验四的 `web_search` / `web_fetch` 就是纯插件扩展：**core 一行没改**。
+`web_search` / `web_fetch` 就是纯插件扩展：**core 一行没改**。
 
 ## 目录结构
 
@@ -15,14 +15,14 @@ dsh-mini/
 ├── pyproject.toml              # src 布局 + pytest pythonpath=src
 ├── README.md
 ├── .env.example                # DEEPSEEK_API_KEY / TAVILY_API_KEY
-├── docs/screenshots/           # lab3-tui.png（实验三界面截图）
+├── docs/screenshots/           # lab3-tui.png（终端界面截图）
 ├── scripts/demo_lab3.py        # 离线录制 TUI → HTML/SVG → 截图
 ├── src/dsh_mini/
 │   ├── __main__.py             # python -m dsh_mini
 │   ├── cli.py                  # typer 命令行：presets / plugins / tools / call / chat
 │   ├── tui.py                  # rich + prompt_toolkit 终端界面
 │   ├── presets.py              # minimal / web / research
-│   ├── core/                   # ← 内核，实验四零改动
+│   ├── core/                   # ← 内核，加能力零改动
 │   │   ├── plugin.py           # Plugin / Context / Runtime
 │   │   ├── agent/
 │   │   │   ├── agent.py        # Agent 本体：模型 / 会话 / 工具 / 预算配置
@@ -49,7 +49,7 @@ dsh-mini/
 │   │       ├── base.py         # Tool 协议 + JSON Schema 参数
 │   │       ├── registry.py     # ToolRegistry（register / names / describe / call）
 │   │       └── builtin.py      # echo / now / calculator
-│   └── plugins/                # ← 实验四只动这里
+│   └── plugins/                # ← 加能力只动这里
 │       ├── __init__.py         # PLUGIN_CATALOG
 │       ├── session.py          # 把 Session 注册成 session 服务
 │       ├── web_search.py       # 免 key 搜索（Bing 优先，DDG html/lite 兜底，可选 Tavily）
@@ -57,8 +57,8 @@ dsh-mini/
 ├── scripts/                    # 演示 / 自检 / 截图脚本
 │   ├── demo_lab3.py            # 离线录制 TUI，导出 HTML/SVG 截图
 │   ├── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
-│   ├── md_to_docx.py           # 实验报告 Markdown → docx（封面 + 1×1 表格截图框）
-│   └── fill_report_template.py # 直接在课程模板上填实验三 / 实验四（各出一份）
+│   ├── md_to_docx.py           # 报告 Markdown → docx（封面 + 1×1 表格截图框）
+│   └── fill_report_template.py # 直接在报告模板上按章节填写（可各出一份）
 ├── run-chat.cmd                # 双击启动聊天界面（桌面快捷方式指向它）
 ├── docs/实验报告.md            # 实验报告源文件（docx 由上面脚本生成）
 └── tests/                      # 62 个用例，全部离线
@@ -77,13 +77,13 @@ dsh-mini/
 | `src/core/tools` | `core/tools/` | Tool 协议 + 注册表 + 内置实现 |
 | Cordis 的 `ctx.plugin(...)` | `core/plugin.py` 的 `Context.plugin()` / `Runtime.load()` | 插件装载、依赖 `inject`、逆序卸载 |
 | preset（dsh 的插件组合配置） | `presets.py` | 一份插件清单 + 每插件配置 |
-| `src/attachment`、`interaction`、`typer` | 未实现 | 课程范围外的能力，README 末尾有说明 |
+| `src/attachment`、`interaction`、`typer` | 未实现 | 本项目范围外的能力，README 末尾有说明 |
 
 ## 快速开始
 
 ```bash
 # 1) 安装（src 布局，必须 -e；否则 python -m dsh_mini 找不到包）
-python -m pip install -e . --no-build-isolation
+python -m pip install -e .
 
 # 2) 配置密钥（可选；不配也能跑，会自动退化到离线模型 / 免 key 搜索）
 cp .env.example .env    # Windows: copy .env.example .env
@@ -104,7 +104,7 @@ dsh-mini call web_fetch '{"url": "https://example.com", "max_chars": 500}'
 dsh-mini chat -p web             # 有 DEEPSEEK_API_KEY 时用真实模型
 dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
 
-# 6) 一条命令自检实验四（不需要 key，工具走真实网络）
+# 6) 一条命令自检联网链路（不需要 key，工具走真实网络）
 python scripts/demo_lab4.py
 ```
 
@@ -113,8 +113,12 @@ python scripts/demo_lab4.py
 | 方式 | 操作 |
 | --- | --- |
 | 命令行 | `python -m dsh_mini chat -p web` |
-| 双击 | 仓库根目录的 `run-chat.cmd`（桌面已建同名快捷方式） |
+| 双击 | 仓库根目录的 `run-chat.cmd`（自动找 Python、首次自动装依赖） |
 | VS Code | 打开本项目后按 `Ctrl+Shift+B`（默认任务，见 `.vscode/tasks.json`） |
+
+**换了台电脑 / 从 GitHub 下载 ZIP 解压后**：右键「全部解压缩」到任意目录（路径别带中文和空格最省事），
+双击解压出来的 `dsh-mini-main` 文件夹里的 `run-chat.cmd` 即可 —— 它会自己找 Python、
+缺依赖时自动 `pip install -e .`，没有 key 就用离线模型。逐步说明见 [docs/使用指南.md](docs/使用指南.md)。
 
 TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
 非交互终端（管道 / 无控制台）时自动退化成逐行读取，方便脚本化自检。
@@ -122,12 +126,12 @@ TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`�
 实验报告源码在 `docs/实验报告.md`，改完重新生成 docx（成品放 D 盘，不占 C 盘空间）：
 
 ```bash
-python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-实验报告-实验三、四.docx"
+python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-实验报告.docx"
 ```
 
 `![图 x 说明]()` 这种空路径会生成「此处插入截图」的 1×1 表格占位，贴图即可。
 
-## 实验三：把内核拆成「插件 + 工具 + agent + 会话 + 提示词」
+## 内核：拆成「插件 + 工具 + agent + 会话 + 提示词」
 
 目标是把一开始那坨平铺代码，重构成和参考实现同构的分层结构，并且**核心可脱离插件单测**：
 
@@ -155,7 +159,7 @@ python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-
 配套：`presets.py`（插件清单 + 每插件配置）、`cli.py`（typer）、`tui.py`（rich + prompt_toolkit）。
 界面截图：`docs/screenshots/lab3-tui.png`（由 `scripts/demo_lab3.py` 离线录制生成）。
 
-## 实验四：web_search / web_fetch —— 纯插件接入，core 零改动
+## 联网能力：web_search / web_fetch —— 纯插件接入，core 零改动
 
 新增能力只动了三处，全在插件层：
 
@@ -194,6 +198,6 @@ python -m pytest -q     # 62 passed
   国内网络访问 DuckDuckGo 不稳时，配 `DSH_MIN_PROXY` 或只用 Bing 后端。
 - `web_fetch` 不做 JS 渲染，也不解析 PDF / 图片。
 - 参考实现里的 `attachment`（附件）、`interaction`（富交互）、`typer`（类型化 RPC）
-  属于课程范围外，本项目未实现。
+  属于本项目范围外，未实现。
 - 离线模型 `OfflineModel` 是规则模拟，只用于演示链路，不做语义理解。
 

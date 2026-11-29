@@ -1,4 +1,4 @@
-"""实验三 / 实验四：preset 预设装配的单元测试。"""
+"""preset 预设装配的单元测试。"""
 
 from __future__ import annotations
 
