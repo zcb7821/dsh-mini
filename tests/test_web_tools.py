@@ -90,6 +90,20 @@ def test_search_falls_back_to_bing_when_ddg_returns_nothing():
     assert "Bing 摘要" in result
 
 
+def test_search_sends_query_as_encoded_param():
+    """中文 / 空格 / & 必须交给 httpx 编码，否则查询会被 URL 拆坏。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.query.decode())
+        assert request.url.params["q"] == "deepseek harness & 教程"
+        return httpx.Response(200, text=BING_HTML)
+
+    search(make_client(handler), "deepseek harness & 教程")
+
+    assert "q=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
+
+
 def test_search_raises_after_all_backends_fail():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("网络不可用", request=request)

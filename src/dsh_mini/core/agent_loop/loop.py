@@ -1,0 +1,100 @@
+"""agent 主循环：模型 ↔ 工具，直到模型给出最终回答。
+
+对照 dsh ``src/core/agent-loop``。这是 core 里最"像 agent"的一段代码，
+流程固定为：
+
+1. 把用户消息写进 session；
+2. 准备消息（准备流水线）→ 调模型（带上工具 schema）；
+3. 模型要调工具 → 执行 → 把结果以 role=tool 回灌 → 回到 2；
+4. 模型不再调工具 → 该条 content 就是最终回答。
+
+安全阀：``max_steps`` 限制循环次数（由 AgentScope 守卫），``max_tool_chars``
+截断超长工具输出，任何工具异常都只以错误文本回灌，绝不会打断整个会话。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from ..agent.known_event_types import ASSISTANT, ERROR, FINAL, REQUEST, TOOL_CALL, TOOL_RESULT, USER
+from ..llm import LLMError
+from ..scope import AgentScope, ScopeExceeded
+from ..session.ref import SessionRef
+from ..session.request_header import RequestHeader
+
+if TYPE_CHECKING:  # 仅类型标注；运行时导入会形成 agent ↔ agent_loop 循环
+    from ..agent.agent import Agent
+
+__all__ = ["run_loop"]
+
+
+def run_loop(agent: "Agent", user_text: str) -> str:
+    """驱动一轮完整的「提问 → 工具调用 → 回答」。"""
+    text = (user_text or "").strip()
+    if not text:
+        return "请输入内容。"
+
+    session = agent.session
+    session.add_user(text)
+    scope = AgentScope(session_id=session.id, max_steps=agent.max_steps, on_event=agent.forward_event)
+    agent.last_scope = scope
+    scope.emit(USER, content=text)
+
+    while True:
+        try:
+            step = scope.begin_step()
+        except ScopeExceeded:
+            message = (
+                f"已达到最大工具调用步数（{agent.max_steps}），为避免死循环已停止。"
+                "请补充信息或调整问题后重试。"
+            )
+            scope.emit(ERROR, content=message)
+            return message
+
+        messages = session.build_request_messages(agent.tools.names())
+        header = RequestHeader(
+            session=SessionRef(session.id, session.turn),
+            model=getattr(agent.model, "name", "?"),
+            turn=step,
+            tool_names=tuple(agent.tools.names()),
+            message_count=len(messages),
+        )
+        scope.emit(REQUEST, **header.as_dict())
+
+        try:
+            response = agent.model.chat(messages, tools=agent.tools.schemas() or None)
+        except LLMError as exc:
+            message = f"模型调用失败：{exc}"
+            scope.emit(ERROR, content=message, step=step)
+            return message
+
+        session.add_assistant(
+            response.content,
+            [call.to_api() for call in response.tool_calls] or None,
+        )
+        if response.content and response.tool_calls:
+            # 只有"边想边调工具"的中间说明才单独推送；最终回答走 final 事件
+            scope.emit(ASSISTANT, content=response.content, step=step)
+
+        if not response.tool_calls:
+            session.trim()
+            answer = response.content or "（模型返回了空内容）"
+            scope.emit(FINAL, content=answer, steps=step, elapsed_ms=scope.elapsed_ms)
+            return answer
+
+        for call in response.tool_calls:
+            scope.emit(TOOL_CALL, id=call.id, name=call.name, arguments=call.arguments, step=step)
+            result = agent.tools.execute(call.name, call.arguments)
+            content = agent.truncate_tool_output(result.content)
+            scope.emit(
+                TOOL_RESULT,
+                id=call.id,
+                name=call.name,
+                ok=result.ok,
+                content=content,
+                elapsed_ms=result.elapsed_ms,
+                step=step,
+            )
+            session.add_tool(call.id, content)
+
+        session.trim()

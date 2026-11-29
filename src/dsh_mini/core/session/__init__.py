@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Iterable, Sequence
 
-from ...system_prompt import DEFAULT_SYSTEM_PROMPT
+from ..system_prompt import DEFAULT_SYSTEM_PROMPT
 from .fork import fork_messages, fork_state
 from .preparation import PreparationInput, PreparationPipeline
 from .prepare import trim_history

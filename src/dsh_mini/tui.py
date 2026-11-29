@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import WordCompleter
@@ -18,7 +18,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 
-from .core.agent.agent_loop import Agent, AgentEvent
+from .core.agent import Agent, AgentEvent
 from .core.plugin import Runtime
 from .presets import Preset
 
@@ -133,15 +133,24 @@ class ChatTUI:
         return True
 
     # ------------------------------------------------------------------- 主循环
+    def _make_ask(self) -> Callable[[], str]:
+        """交互终端用 prompt_toolkit（补全 + 历史），管道 / 无控制台时退化成 input()。"""
+        try:
+            session: PromptSession[str] = PromptSession(
+                history=FileHistory(str(self._history_file)),
+                completer=WordCompleter(COMMANDS, ignore_case=True),
+            )
+        except Exception as exc:  # noqa: BLE001 - 非 tty（CI / 管道）时 prompt_toolkit 会抛
+            self.console.print(f"[dim]（当前不是交互终端：{type(exc).__name__}，退化为逐行读取）[/dim]")
+            return lambda: input("你 > ")
+        return lambda: session.prompt("你 > ")
+
     def run(self) -> None:
         self.banner()
-        session: PromptSession[str] = PromptSession(
-            history=FileHistory(str(self._history_file)),
-            completer=WordCompleter(COMMANDS, ignore_case=True),
-        )
+        ask = self._make_ask()
         while True:
             try:
-                line = session.prompt("你 > ")
+                line = ask()
             except KeyboardInterrupt:
                 self.console.print("\n[yellow]（Ctrl+C）继续输入，/exit 退出[/yellow]")
                 continue

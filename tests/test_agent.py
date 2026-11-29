@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dsh_mini.core.agent.agent_loop import Agent
-from dsh_mini.core.agent.llm import LLMError, LLMResponse, ToolCall
+from dsh_mini.core.agent import Agent
+from dsh_mini.core.llm import LLMError, LLMResponse, ToolCall
 from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
-from dsh_mini.core.agent.session import Session
+from dsh_mini.core.session import Session
 
 
 class ScriptedModel:

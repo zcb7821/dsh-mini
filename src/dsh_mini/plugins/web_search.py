@@ -129,12 +129,13 @@ def _tavily(client: httpx.Client, query: str, limit: int, api_key: str) -> list[
     ]
 
 
-# 后端表：名字 -> (URL 模板, 解析器)
+# 后端表：名字 -> (URL, 解析器)
 # 顺序按国内网络可达性排：Bing 通常直连可用，DuckDuckGo 放后面兜底。
+# 关键词统一走 params 交给 httpx 编码：中文、空格、& 都不会把查询拆坏。
 _BACKENDS: tuple[tuple[str, str, Callable[[str, int], list[SearchHit]]], ...] = (
-    ("bing", "https://cn.bing.com/search?q={q}", parse_bing),
-    ("duckduckgo-html", "https://html.duckduckgo.com/html/?q={q}", parse_ddg_html),
-    ("duckduckgo-lite", "https://lite.duckduckgo.com/lite/?q={q}", parse_ddg_lite),
+    ("bing", "https://cn.bing.com/search", parse_bing),
+    ("duckduckgo-html", "https://html.duckduckgo.com/html/", parse_ddg_html),
+    ("duckduckgo-lite", "https://lite.duckduckgo.com/lite/", parse_ddg_lite),
 )
 
 
@@ -159,9 +160,9 @@ def search(
         except Exception as exc:  # noqa: BLE001 - 后端失败要能降级
             errors.append(f"tavily: {type(exc).__name__}: {exc}")
 
-    for name, template, parser in _BACKENDS:
+    for name, url, parser in _BACKENDS:
         try:
-            response = client.get(template.format(q=query))
+            response = client.get(url, params={"q": query})
             response.raise_for_status()
             hits = parser(response.text, limit)
             if hits:

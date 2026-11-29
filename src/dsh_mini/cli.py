@@ -20,8 +20,8 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
-from .core.agent.agent_loop import Agent
-from .core.agent.llm import DeepSeekModel, LLMError, OfflineModel
+from .core.agent import Agent
+from .core.llm import DeepSeekModel, LLMError, OfflineModel
 from .core.plugin import PluginError, Runtime
 from .plugins import PLUGIN_CATALOG
 from .presets import get_preset, list_presets

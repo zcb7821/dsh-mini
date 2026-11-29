@@ -24,39 +24,51 @@ dsh-mini/
 │   ├── presets.py              # minimal / web / research
 │   ├── core/                   # ← 内核，实验四零改动
 │   │   ├── plugin.py           # Plugin / Context / Runtime
-│   │   ├── tools/
-│   │   │   ├── base.py         # Tool 协议 + JSON Schema 参数
-│   │   │   ├── registry.py     # ToolRegistry（register / names / describe / call）
-│   │   │   └── builtin.py      # echo / now / calculator
 │   │   ├── agent/
-│   │   │   ├── agent_loop.py   # LLM → tool_call → 执行 → 回灌 → 收尾
-│   │   │   ├── llm.py          # DeepSeek 客户端 + OfflineModel（无 key 可演示）
-│   │   │   ├── scope.py        # 单轮对话的请求 / 事件收集
-│   │   │   ├── known_event_types.py
-│   │   │   └── session/        # 会话按职责拆分（对照参考实现）
-│   │   │       ├── types.py            # Message / ToolCall / ToolResult
-│   │   │       ├── surface.py          # Session：对外 API
-│   │   │       ├── tool_history.py     # tool_call ↔ tool 结果配对
-│   │   │       ├── preparation.py      # PreparationPipeline（插件可扩展）
-│   │   │       ├── prepare.py          # 修剪 / 补全 / 关闭未完成调用
-│   │   │       ├── fork.py             # 分支会话
-│   │   │       ├── ref.py              # 会话引用
-│   │   │       └── request_header.py   # 请求头拼装
-│   │   └── system_prompt/__init__.py   # DEFAULT_SYSTEM_PROMPT + build_system_prompt
+│   │   │   ├── agent.py        # Agent 本体：模型 / 会话 / 工具 / 预算配置
+│   │   │   └── known_event_types.py  # 事件协议常量
+│   │   ├── agent_loop/
+│   │   │   └── loop.py         # 主循环：LLM → tool_call → 执行 → 回灌 → 收尾
+│   │   ├── llm/
+│   │   │   ├── chat.py         # ChatModel 协议 / LLMResponse / ToolCall
+│   │   │   ├── deepseek.py     # DeepSeek 客户端（重试 + 错误归一化）
+│   │   │   └── offline.py      # OfflineModel（无 key 也能演示工具链路）
+│   │   ├── scope/
+│   │   │   └── scope.py        # 单轮对话的步数预算 / 事件总线 / 耗时
+│   │   ├── session/            # 会话按职责拆分（对照参考实现）
+│   │   │   ├── types.py            # Message / SessionState
+│   │   │   ├── surface.py          # 投影成 API 消息列表
+│   │   │   ├── tool_history.py     # tool_call ↔ tool 结果配对
+│   │   │   ├── preparation.py      # PreparationPipeline（可插拔）
+│   │   │   ├── prepare.py          # 修剪 / 补全 / 关闭未完成调用
+│   │   │   ├── fork.py             # 分支会话
+│   │   │   ├── ref.py              # 会话引用
+│   │   │   └── request_header.py   # 请求头拼装
+│   │   ├── system_prompt/__init__.py   # DEFAULT_SYSTEM_PROMPT + build_system_prompt
+│   │   └── tools/
+│   │       ├── base.py         # Tool 协议 + JSON Schema 参数
+│   │       ├── registry.py     # ToolRegistry（register / names / describe / call）
+│   │       └── builtin.py      # echo / now / calculator
 │   └── plugins/                # ← 实验四只动这里
 │       ├── __init__.py         # PLUGIN_CATALOG
 │       ├── session.py          # 把 Session 注册成 session 服务
-│       ├── web_search.py       # 免 key 搜索（DDG html/lite + Bing 兜底，可选 Tavily）
+│       ├── web_search.py       # 免 key 搜索（Bing 优先，DDG html/lite 兜底，可选 Tavily）
 │       └── web_fetch.py        # httpx + bs4 抓正文，按字符截断
-└── tests/                      # 57 个用例，全部离线
+├── scripts/                    # 演示 / 自检 / 截图脚本
+│   ├── demo_lab3.py            # 离线录制 TUI，导出 HTML/SVG 截图
+│   └── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
+└── tests/                      # 62 个用例，全部离线
 ```
 
 ## 和参考实现（dsh）的对应关系
 
 | dsh（TypeScript / Cordis） | dsh-mini（Python） | 说明 |
 | --- | --- | --- |
-| `src/core/session/*` | `core/agent/session/*` | 会话按职责拆分：surface / tool-history / preparation / fork / ref / request-header |
-| `src/core/agent-loop` | `core/agent/agent_loop.py` | 一轮对话的状态机，事件通过回调抛给前端 |
+| `src/core/agent` | `core/agent/agent.py` | Agent 本体：持有模型 / 会话 / 工具 / 预算配置 |
+| `src/core/agent-loop` | `core/agent_loop/loop.py` | 一轮对话的状态机，事件通过回调抛给前端 |
+| `src/core/llm` | `core/llm/` | 模型协议 + DeepSeek 适配 + 离线演示模型 |
+| `src/core/scope` | `core/scope/scope.py` | 步数预算、事件总线、耗时统计 |
+| `src/core/session/*` | `core/session/*` | 会话按职责拆分：surface / tool-history / preparation / fork / ref / request-header |
 | `src/core/system-prompt` | `core/system_prompt/` | 默认提示词 + 按当前工具动态拼装 |
 | `src/core/tools` | `core/tools/` | Tool 协议 + 注册表 + 内置实现 |
 | Cordis 的 `ctx.plugin(...)` | `core/plugin.py` 的 `Context.plugin()` / `Runtime.load()` | 插件装载、依赖 `inject`、逆序卸载 |
@@ -87,9 +99,13 @@ dsh-mini call web_fetch '{"url": "https://example.com", "max_chars": 500}'
 # 5) 进聊天界面
 dsh-mini chat -p web             # 有 DEEPSEEK_API_KEY 时用真实模型
 dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
+
+# 6) 一条命令自检实验四（不需要 key，工具走真实网络）
+python scripts/demo_lab4.py
 ```
 
 TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
+非交互终端（管道 / 无控制台）时自动退化成逐行读取，方便脚本化自检。
 
 ## 实验三：把内核拆成「插件 + 工具 + agent + 会话 + 提示词」
 
@@ -101,16 +117,20 @@ TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`�
    - 同一个插件只装一次，卸载按注册逆序执行；
    - `ctx.on_dispose()` 登记资源回收（httpx client 就靠它关）。
 2. `core/tools/`：`Tool` 协议 + `ToolRegistry`（注册 / 重名保护 / JSON Schema / 统一异常包装）。
-3. `core/agent/agent_loop.py`：一轮对话的状态机
+3. `core/agent/agent.py` + `core/agent_loop/loop.py`：Agent 只持有模型 / 会话 / 工具 / 预算，
+   循环本体是状态机
    `LLM 请求 → 解析 tool_calls → 执行 → 结果回灌 → 再请求 → 无 tool_call 则收尾`，
-   通过 `on_event` 把 `tool_call` / `tool_result` / `assistant` / `request` 抛给界面。
-4. `core/agent/session/`：会话按职责拆成
-   `types`（数据结构）、`surface`（对外 API）、`tool_history`（配对与去孤儿）、
-   `preparation`（可扩展的预处理管线）、`prepare`（修剪 / 补全 / 关闭未完成调用）、
+   通过 `on_event` 把 `tool_call` / `tool_result` / `assistant` / `request` 抛给界面
+   （拆两层是为了能脱离 TUI 单测循环，也能脱离循环构造 agent）。
+4. `core/llm/`：`chat`（协议与数据结构）、`deepseek`（真实模型 + 重试 + 错误归一化）、
+   `offline`（无 key 演示模型）；再配 `core/scope/`（步数预算与事件总线）。
+5. `core/session/`：会话按职责拆成
+   `types`（数据结构）、`surface`（投影成 API 消息）、`tool_history`（配对与去孤儿）、
+   `preparation`（可插拔的预处理管线）、`prepare`（修剪 / 补全 / 关闭未完成调用）、
    `fork`、`ref`、`request_header`。
-5. `core/system_prompt/`：默认提示词 + 按当前注册工具动态拼装（所以 `SessionPlugin`
+6. `core/system_prompt/`：默认提示词 + 按当前注册工具动态拼装（所以 `SessionPlugin`
    传的是**工厂函数**，等工具注册完再取名字）。
-6. `plugins/session.py`：只做装配（按配置构造 `Session` 并 `provide`），实现留在 core。
+7. `plugins/session.py`：只做装配（按配置构造 `Session` 并 `provide`），实现留在 core。
 
 配套：`presets.py`（插件清单 + 每插件配置）、`cli.py`（typer）、`tui.py`（rich + prompt_toolkit）。
 界面截图：`docs/screenshots/lab3-tui.png`（由 `scripts/demo_lab3.py` 离线录制生成）。
@@ -134,13 +154,15 @@ TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`�
 - 两个插件都遵守「工具失败不炸 agent」：异常被 `ToolRegistry` 包装成错误文本回灌给模型，
   模型可以换个关键词或换个 URL 重试（这比整轮崩掉更实用）。
 - `search()` / `fetch_page()` 都接受外部传入的 `httpx.Client`，所以测试可以注入
-  `httpx.MockTransport`，**57 个用例全程不联网**。
+  `httpx.MockTransport`，**62 个用例全程不联网**。
+- 搜索关键词通过 `params` 交给 httpx 编码：中文、空格、`&` 都不会把 URL 里的查询拆坏
+  （早期版本直接拼 `?q={q}`，带空格的句子会被后端截断成第一个词）。
 - 代理：`DSH_MIN_PROXY`（或 preset 里的 `proxy` 配置）透传给 httpx。
 
 ## 测试
 
 ```bash
-python -m pytest -q     # 57 passed
+python -m pytest -q     # 62 passed
 ```
 
 覆盖点：插件装载 / 依赖检查 / 幂等 / 逆序卸载、工具注册与异常包装、agent 循环与事件、

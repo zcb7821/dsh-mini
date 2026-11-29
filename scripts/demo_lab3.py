@@ -19,8 +19,8 @@ from rich.markdown import Markdown  # noqa: E402
 from rich.panel import Panel  # noqa: E402
 from rich.terminal_theme import SVG_EXPORT_THEME  # noqa: E402
 
-from dsh_mini.core.agent.agent_loop import Agent  # noqa: E402
-from dsh_mini.core.agent.llm import OfflineModel  # noqa: E402
+from dsh_mini.core.agent import Agent  # noqa: E402
+from dsh_mini.core.llm import OfflineModel  # noqa: E402
 from dsh_mini.core.plugin import Runtime  # noqa: E402
 from dsh_mini.plugins import PLUGIN_CATALOG  # noqa: E402
 from dsh_mini.presets import get_preset  # noqa: E402
@@ -37,12 +37,13 @@ QUESTIONS = [
 
 # 覆盖 rich HTML 导出里的 `Menlo/Consolas` 字体栈：SimSun 的 ASCII 是半角、
 # 汉字是全角（1:2），正好等于终端单元格；框线字符也能首尾相连。
+# line-height 给足：粗体/斜体的中文字形比行盒高，1.3 会压到下一行。
 _EXTRA_CSS = """<style>
 html, body { margin: 0; padding: 0; }
 pre, pre code, pre span {
     font-family: "SimSun", "NSimSun", monospace !important;
     font-size: 15px;
-    line-height: 1.3;
+    line-height: 1.6;
 }
 pre { padding: 20px 24px; }
 </style>
