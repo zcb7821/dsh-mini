@@ -57,7 +57,8 @@ dsh-mini/
 ├── scripts/                    # 演示 / 自检 / 截图脚本
 │   ├── demo_lab3.py            # 离线录制 TUI，导出 HTML/SVG 截图
 │   ├── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
-│   └── md_to_docx.py           # 实验报告 Markdown → docx（封面 + 1×1 表格截图框）
+│   ├── md_to_docx.py           # 实验报告 Markdown → docx（封面 + 1×1 表格截图框）
+│   └── fill_report_template.py # 直接在课程模板上填实验三 / 实验四（各出一份）
 ├── run-chat.cmd                # 双击启动聊天界面（桌面快捷方式指向它）
 ├── docs/实验报告.md            # 实验报告源文件（docx 由上面脚本生成）
 └── tests/                      # 62 个用例，全部离线
