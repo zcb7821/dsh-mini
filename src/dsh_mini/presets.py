@@ -1,0 +1,80 @@
+"""preset：一组插件的命名组合（dsh preset 的最小实现）。
+
+dsh 的 preset 本质就是「插件清单 + 每个插件的配置」，用来一键切换 agent 能力，
+而核心代码不需要任何 if/else。本项目的预设：
+
+=================  ==================================================
+minimal            最小 core：会话 + 内置工具（实验三）
+web                追加 web_search / web_fetch（实验四）
+research           在 web 基础上加大抓取长度与搜索条数
+=================  ==================================================
+
+新增能力时只要写一个 Plugin 类并在这里登记，无需改动 Runtime / Agent。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+__all__ = ["Preset", "PRESETS", "get_preset", "list_presets"]
+
+
+@dataclass(frozen=True)
+class Preset:
+    name: str
+    description: str
+    plugins: tuple[str, ...]
+    config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    def config_for(self, plugin: str) -> dict[str, Any]:
+        """取某个插件在本预设下的配置；没有则为空 dict。"""
+        return dict(self.config.get(plugin, {}))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "plugins": list(self.plugins),
+            "config": {key: dict(value) for key, value in self.config.items()},
+        }
+
+
+MINIMAL = Preset(
+    name="minimal",
+    description="最小 core：会话 + 内置工具（echo / now / calculator）",
+    plugins=("session", "builtin_tools"),
+)
+
+WEB = Preset(
+    name="web",
+    description="在 minimal 上追加联网能力：web_search / web_fetch",
+    plugins=("session", "builtin_tools", "web_search", "web_fetch"),
+    config={
+        "web_search": {"timeout": 20, "limit": 5},
+        "web_fetch": {"timeout": 25, "max_chars": 6000},
+    },
+)
+
+RESEARCH = Preset(
+    name="research",
+    description="调研模式：搜索条数更多、抓取正文更长",
+    plugins=("session", "builtin_tools", "web_search", "web_fetch"),
+    config={
+        "web_search": {"timeout": 30, "limit": 8},
+        "web_fetch": {"timeout": 30, "max_chars": 12000},
+    },
+)
+
+PRESETS: dict[str, Preset] = {preset.name: preset for preset in (MINIMAL, WEB, RESEARCH)}
+
+
+def get_preset(name: str) -> Preset:
+    try:
+        return PRESETS[name]
+    except KeyError as exc:
+        raise ValueError(f"未知预设 {name!r}；可用预设: {', '.join(sorted(PRESETS))}") from exc
+
+
+def list_presets() -> list[Preset]:
+    return list(PRESETS.values())

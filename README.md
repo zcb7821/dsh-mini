@@ -1,0 +1,156 @@
+# dsh-mini
+
+一个最小可用的**插件式 agent harness**（Python 版），课程实验三 / 实验四的交付物。
+
+它把 `deepseek-harness`（TypeScript + Cordis）的核心思想压缩成几百行 Python：
+**一切都是插件**，内核只提供「插件管理器 + 工具注册表 + agent 循环 + 会话管理」，
+能力（内置工具、联网搜索、网页抓取）全部以插件形式接入，用 preset 组合。
+
+实验四的 `web_search` / `web_fetch` 就是纯插件扩展：**core 一行没改**。
+
+## 目录结构
+
+```
+dsh-mini/
+├── pyproject.toml              # src 布局 + pytest pythonpath=src
+├── README.md
+├── .env.example                # DEEPSEEK_API_KEY / TAVILY_API_KEY
+├── docs/screenshots/           # lab3-tui.png（实验三界面截图）
+├── scripts/demo_lab3.py        # 离线录制 TUI → HTML/SVG → 截图
+├── src/dsh_mini/
+│   ├── __main__.py             # python -m dsh_mini
+│   ├── cli.py                  # typer 命令行：presets / plugins / tools / call / chat
+│   ├── tui.py                  # rich + prompt_toolkit 终端界面
+│   ├── presets.py              # minimal / web / research
+│   ├── core/                   # ← 内核，实验四零改动
+│   │   ├── plugin.py           # Plugin / Context / Runtime
+│   │   ├── tools/
+│   │   │   ├── base.py         # Tool 协议 + JSON Schema 参数
+│   │   │   ├── registry.py     # ToolRegistry（register / names / describe / call）
+│   │   │   └── builtin.py      # echo / now / calculator
+│   │   ├── agent/
+│   │   │   ├── agent_loop.py   # LLM → tool_call → 执行 → 回灌 → 收尾
+│   │   │   ├── llm.py          # DeepSeek 客户端 + OfflineModel（无 key 可演示）
+│   │   │   ├── scope.py        # 单轮对话的请求 / 事件收集
+│   │   │   ├── known_event_types.py
+│   │   │   └── session/        # 会话按职责拆分（对照参考实现）
+│   │   │       ├── types.py            # Message / ToolCall / ToolResult
+│   │   │       ├── surface.py          # Session：对外 API
+│   │   │       ├── tool_history.py     # tool_call ↔ tool 结果配对
+│   │   │       ├── preparation.py      # PreparationPipeline（插件可扩展）
+│   │   │       ├── prepare.py          # 修剪 / 补全 / 关闭未完成调用
+│   │   │       ├── fork.py             # 分支会话
+│   │   │       ├── ref.py              # 会话引用
+│   │   │       └── request_header.py   # 请求头拼装
+│   │   └── system_prompt/__init__.py   # DEFAULT_SYSTEM_PROMPT + build_system_prompt
+│   └── plugins/                # ← 实验四只动这里
+│       ├── __init__.py         # PLUGIN_CATALOG
+│       ├── session.py          # 把 Session 注册成 session 服务
+│       ├── web_search.py       # 免 key 搜索（DDG html/lite + Bing 兜底，可选 Tavily）
+│       └── web_fetch.py        # httpx + bs4 抓正文，按字符截断
+└── tests/                      # 57 个用例，全部离线
+```
+
+## 和参考实现（dsh）的对应关系
+
+| dsh（TypeScript / Cordis） | dsh-mini（Python） | 说明 |
+| --- | --- | --- |
+| `src/core/session/*` | `core/agent/session/*` | 会话按职责拆分：surface / tool-history / preparation / fork / ref / request-header |
+| `src/core/agent-loop` | `core/agent/agent_loop.py` | 一轮对话的状态机，事件通过回调抛给前端 |
+| `src/core/system-prompt` | `core/system_prompt/` | 默认提示词 + 按当前工具动态拼装 |
+| `src/core/tools` | `core/tools/` | Tool 协议 + 注册表 + 内置实现 |
+| Cordis 的 `ctx.plugin(...)` | `core/plugin.py` 的 `Context.plugin()` / `Runtime.load()` | 插件装载、依赖 `inject`、逆序卸载 |
+| preset（dsh 的插件组合配置） | `presets.py` | 一份插件清单 + 每插件配置 |
+| `src/attachment`、`interaction`、`typer` | 未实现 | 课程范围外的能力，README 末尾有说明 |
+
+## 快速开始
+
+```bash
+# 1) 安装（src 布局，必须 -e；否则 python -m dsh_mini 找不到包）
+python -m pip install -e . --no-build-isolation
+
+# 2) 配置密钥（可选；不配也能跑，会自动退化到离线模型 / 免 key 搜索）
+cp .env.example .env    # Windows: copy .env.example .env
+
+# 3) 看看有什么
+dsh-mini presets                 # minimal / web / research
+dsh-mini plugins                 # 插件目录（含版本与依赖）
+dsh-mini tools -p web            # 某预设下注册的工具 + JSON Schema
+
+# 4) 不经过模型，直接调工具（最快验证联网是否通）
+dsh-mini call web_search '{"query": "deepseek harness"}'
+dsh-mini call web_fetch '{"url": "https://example.com", "max_chars": 500}'
+
+# Windows PowerShell 会把 JSON 里的双引号吞掉，改用 - 从标准输入读：
+# '{"query": "deepseek harness"}' | dsh-mini call web_search - -p web
+
+# 5) 进聊天界面
+dsh-mini chat -p web             # 有 DEEPSEEK_API_KEY 时用真实模型
+dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
+```
+
+TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`。
+
+## 实验三：把内核拆成「插件 + 工具 + agent + 会话 + 提示词」
+
+目标是把一开始那坨平铺代码，重构成和参考实现同构的分层结构，并且**核心可脱离插件单测**：
+
+1. `core/plugin.py`：`Plugin` / `Context` / `Runtime` 三角色。
+   - `inject` 声明依赖服务，装载前检查；
+   - `ctx.provide()` 暴露服务、`ctx.require()` 取用；
+   - 同一个插件只装一次，卸载按注册逆序执行；
+   - `ctx.on_dispose()` 登记资源回收（httpx client 就靠它关）。
+2. `core/tools/`：`Tool` 协议 + `ToolRegistry`（注册 / 重名保护 / JSON Schema / 统一异常包装）。
+3. `core/agent/agent_loop.py`：一轮对话的状态机
+   `LLM 请求 → 解析 tool_calls → 执行 → 结果回灌 → 再请求 → 无 tool_call 则收尾`，
+   通过 `on_event` 把 `tool_call` / `tool_result` / `assistant` / `request` 抛给界面。
+4. `core/agent/session/`：会话按职责拆成
+   `types`（数据结构）、`surface`（对外 API）、`tool_history`（配对与去孤儿）、
+   `preparation`（可扩展的预处理管线）、`prepare`（修剪 / 补全 / 关闭未完成调用）、
+   `fork`、`ref`、`request_header`。
+5. `core/system_prompt/`：默认提示词 + 按当前注册工具动态拼装（所以 `SessionPlugin`
+   传的是**工厂函数**，等工具注册完再取名字）。
+6. `plugins/session.py`：只做装配（按配置构造 `Session` 并 `provide`），实现留在 core。
+
+配套：`presets.py`（插件清单 + 每插件配置）、`cli.py`（typer）、`tui.py`（rich + prompt_toolkit）。
+界面截图：`docs/screenshots/lab3-tui.png`（由 `scripts/demo_lab3.py` 离线录制生成）。
+
+## 实验四：web_search / web_fetch —— 纯插件接入，core 零改动
+
+新增能力只动了三处，全在插件层：
+
+- `plugins/web_search.py`：后端按顺序尝试
+  `tavily（配了 key 才用）→ html.duckduckgo.com → lite.duckduckgo.com → cn.bing.com`，
+  任一后端拿到结果就返回，全失败才抛 `RuntimeError`，且错误信息带上每个后端的原因。
+  免 key 可用；解析逻辑是纯函数（`parse_ddg_html` / `parse_ddg_lite` / `parse_bing`）。
+- `plugins/web_fetch.py`：httpx 抓页（跟随跳转、超时、可选代理）→ bs4 去掉
+  `script/style/nav/footer/...` → 抽取标题 + 正文 → 按 `max_chars` 截断（附原始长度提示）。
+  非 `http(s)` 协议、二进制 content-type 直接报可读错误。
+- `plugins/__init__.py`：`PLUGIN_CATALOG` 里登记两个类；`presets.py` 里加 `web` / `research`。
+
+设计要点：
+
+- 两个插件都遵守「工具失败不炸 agent」：异常被 `ToolRegistry` 包装成错误文本回灌给模型，
+  模型可以换个关键词或换个 URL 重试（这比整轮崩掉更实用）。
+- `search()` / `fetch_page()` 都接受外部传入的 `httpx.Client`，所以测试可以注入
+  `httpx.MockTransport`，**57 个用例全程不联网**。
+- 代理：`DSH_MIN_PROXY`（或 preset 里的 `proxy` 配置）透传给 httpx。
+
+## 测试
+
+```bash
+python -m pytest -q     # 57 passed
+```
+
+覆盖点：插件装载 / 依赖检查 / 幂等 / 逆序卸载、工具注册与异常包装、agent 循环与事件、
+会话配对与修剪、预设装配、搜索解析与多后端降级、正文抽取与截断、fetch 的错误分支。
+
+## 已知限制
+
+- `web_search` 依赖搜索引擎的 HTML 结构，对方改版会导致解析失效（已做多后端兜底）；
+  国内网络访问 DuckDuckGo 不稳时，配 `DSH_MIN_PROXY` 或只用 Bing 后端。
+- `web_fetch` 不做 JS 渲染，也不解析 PDF / 图片。
+- 参考实现里的 `attachment`（附件）、`interaction`（富交互）、`typer`（类型化 RPC）
+  属于课程范围外，本项目未实现。
+- 离线模型 `OfflineModel` 是规则模拟，只用于演示链路，不做语义理解。
+

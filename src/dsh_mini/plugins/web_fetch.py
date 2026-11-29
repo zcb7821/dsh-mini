@@ -1,0 +1,90 @@
+"""web_fetch 插件：抓取网页并抽取正文。
+
+对照 dsh 的 attachment/web 能力，这里只保留最小可用版本：
+- httpx 抓取（跟随跳转、自动识别编码、超时可控）；
+- BeautifulSoup 去掉 script/style/nav/footer 等噪声，只留正文文本；
+- 按 ``max_chars`` 截断，避免把上下文塞爆；
+- client 通过 ``ctx.on_dispose`` 关闭，插件卸载不留连接。
+"""
+
+from __future__ import annotations
+
+import os
+
+import httpx
+from bs4 import BeautifulSoup
+
+from ..core.plugin import Context, Plugin
+
+__all__ = ["WebFetchPlugin", "extract_text", "fetch_page"]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+_NOISE = ("script", "style", "noscript", "nav", "footer", "header", "aside", "form", "iframe", "svg")
+
+
+def extract_text(html: str, max_chars: int = 6000) -> str:
+    """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    for tag in soup(_NOISE):
+        tag.decompose()
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    body = soup.body or soup
+    text = "\n".join(
+        line.strip() for line in body.get_text("\n").splitlines() if line.strip()
+    )
+    if title:
+        text = f"{title}\n\n{text}"
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n…（已截断，原始长度 {len(text)} 字符）"
+    return text
+
+
+def fetch_page(client: httpx.Client, url: str, max_chars: int = 6000) -> str:
+    """抓取一个 URL 并返回 ``标题 + 正文`` 文本。"""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("url 必须以 http:// 或 https:// 开头")
+    response = client.get(url, follow_redirects=True)
+    response.raise_for_status()
+    content_type = response.headers.get("content-type", "")
+    if "html" not in content_type and "text" not in content_type and content_type:
+        raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text）")
+    body = extract_text(response.text, max_chars)
+    return f"URL: {response.url}\n\n{body}"
+
+
+class WebFetchPlugin(Plugin):
+    """注册 ``web_fetch`` 工具。"""
+
+    name = "web_fetch"
+    version = "0.1.0"
+
+    def apply(self, ctx: Context) -> None:
+        proxy = ctx.get_config("proxy") or os.getenv("DSH_MIN_PROXY") or None
+        client = httpx.Client(
+            timeout=float(ctx.get_config("timeout", 25)),
+            follow_redirects=True,
+            proxy=proxy,
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+        )
+        ctx.on_dispose(client.close)
+        default_chars = int(ctx.get_config("max_chars", 6000))
+
+        @ctx.tool(
+            name="web_fetch",
+            description="抓取指定网页并返回正文纯文本（已去除脚本 / 导航），用于精读搜索结果。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要抓取的完整网址，http(s):// 开头"},
+                    "max_chars": {"type": "integer", "description": "正文最大字符数，默认 6000"},
+                },
+                "required": ["url"],
+            },
+        )
+        def web_fetch(url: str, max_chars: int = 0) -> str:
+            return fetch_page(client, url, max_chars or default_chars)
