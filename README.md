@@ -120,9 +120,10 @@ TUI 里支持 `/help`、`/tools`、`/plugins`、`/preset`、`/clear`、`/exit`�
 新增能力只动了三处，全在插件层：
 
 - `plugins/web_search.py`：后端按顺序尝试
-  `tavily（配了 key 才用）→ html.duckduckgo.com → lite.duckduckgo.com → cn.bing.com`，
+  `tavily（配了 key 才用）→ cn.bing.com → html.duckduckgo.com → lite.duckduckgo.com`，
   任一后端拿到结果就返回，全失败才抛 `RuntimeError`，且错误信息带上每个后端的原因。
-  免 key 可用；解析逻辑是纯函数（`parse_ddg_html` / `parse_ddg_lite` / `parse_bing`）。
+  免 key 可用；解析逻辑是纯函数（`parse_bing` / `parse_ddg_html` / `parse_ddg_lite`）。
+  Bing 排在最前是因为国内可直连（实测 DuckDuckGo 连接超时），连接阶段只等 5s 就换下一个。
 - `plugins/web_fetch.py`：httpx 抓页（跟随跳转、超时、可选代理）→ bs4 去掉
   `script/style/nav/footer/...` → 抽取标题 + 正文 → 按 `max_chars` 截断（附原始长度提示）。
   非 `http(s)` 协议、二进制 content-type 直接报可读错误。

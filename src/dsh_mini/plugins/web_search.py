@@ -1,6 +1,7 @@
 """web_search 插件：免 key 的网页搜索，可选 Tavily。
 
-- 默认走 DuckDuckGo 的 HTML / Lite 页面（免 key、无需注册）；
+- 默认免 key：Bing → DuckDuckGo HTML → DuckDuckGo Lite 逐级兜底
+  （Bing 放最前是因为国内可直连，DDG 常被墙）；
 - 配了 ``TAVILY_API_KEY`` 时优先用 Tavily；
 - 多后端逐级兜底，全挂了才报错；
 - 搜索逻辑抽成模块级 ``search``，测试时注入 MockTransport client，不联网。
@@ -129,10 +130,11 @@ def _tavily(client: httpx.Client, query: str, limit: int, api_key: str) -> list[
 
 
 # 后端表：名字 -> (URL 模板, 解析器)
+# 顺序按国内网络可达性排：Bing 通常直连可用，DuckDuckGo 放后面兜底。
 _BACKENDS: tuple[tuple[str, str, Callable[[str, int], list[SearchHit]]], ...] = (
+    ("bing", "https://cn.bing.com/search?q={q}", parse_bing),
     ("duckduckgo-html", "https://html.duckduckgo.com/html/?q={q}", parse_ddg_html),
     ("duckduckgo-lite", "https://lite.duckduckgo.com/lite/?q={q}", parse_ddg_lite),
-    ("bing", "https://cn.bing.com/search?q={q}", parse_bing),
 )
 
 
@@ -180,7 +182,8 @@ class WebSearchPlugin(Plugin):
     def apply(self, ctx: Context) -> None:
         proxy = ctx.get_config("proxy") or os.getenv("DSH_MIN_PROXY") or None
         client = httpx.Client(
-            timeout=float(ctx.get_config("timeout", 20)),
+            # 连接阶段快速失败（5s），避免某个后端被墙时整轮等满超时
+            timeout=httpx.Timeout(float(ctx.get_config("timeout", 20)), connect=5.0),
             follow_redirects=True,
             proxy=proxy,
             headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},

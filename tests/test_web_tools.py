@@ -63,17 +63,19 @@ def test_parse_bing_extracts_title_url_snippet():
 
 # ---------------------------------------------------------------------- search
 def test_search_uses_first_backend_that_returns_hits():
-    calls: list[str] = []
+    hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(str(request.url))
+        hosts.append(request.url.host)
+        if "bing.com" in request.url.host:
+            return httpx.Response(200, text=BING_HTML)
         return httpx.Response(200, text=DDG_HTML)
 
     result = search(make_client(handler), "dsh agent")
 
-    assert "duckduckgo-html" in result
-    assert "https://example.com/a" in result
-    assert len(calls) == 1  # 第一个后端成功就不再打后面的
+    assert "搜索后端: bing" in result
+    assert "https://example.org/c" in result
+    assert hosts == ["cn.bing.com"]  # 第一个后端成功就不再打后面的
 
 
 def test_search_falls_back_to_bing_when_ddg_returns_nothing():
