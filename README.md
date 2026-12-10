@@ -116,6 +116,11 @@ dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
 
 # 6) 一条命令自检联网链路（不需要 key，工具走真实网络）
 python scripts/demo_lab4.py
+
+# 7) 无人值守：一个问题进，一段答案出（stdout 只有答案，给评测平台 / 脚本用）
+dsh-mini ask "奶娃闪身步是什么梗" -p web
+echo 奶娃闪身步是什么梗 | python -m dsh_mini ask - -p web --trace   # --trace 的过程信息走 stderr
+run-agent.cmd "奶娃闪身步是什么梗"        # 同一件事的 exe 友好包装（harness-bench 用这个）
 ```
 
 > **Windows 下 `call` 怎么传 JSON**：PowerShell 会吞掉命令行里的双引号，所以支持三种写法 ——

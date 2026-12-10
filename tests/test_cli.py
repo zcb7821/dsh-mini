@@ -44,6 +44,29 @@ def test_call_reads_arguments_from_json_file(tmp_path):
     assert "从文件读参数" in result.output
 
 
+def test_ask_prints_answer_from_argument():
+    """``ask`` 是被评测平台当「考生」调用的入口：stdout 只该有答案。"""
+    result = CliRunner().invoke(cli.app, ["ask", "你好", "-p", "minimal", "--offline"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip()
+
+
+def test_ask_reads_question_from_stdin():
+    result = CliRunner().invoke(
+        cli.app, ["ask", "-", "-p", "minimal", "--offline"], input="你好"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip()
+
+
+def test_ask_empty_question_exits_with_2():
+    result = CliRunner().invoke(cli.app, ["ask", "-", "-p", "minimal", "--offline"], input="")
+
+    assert result.exit_code == 2
+
+
 def test_call_missing_json_file_reports_error(tmp_path):
     missing = tmp_path / "nope.json"
 
