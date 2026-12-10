@@ -4,22 +4,39 @@ harness-bench 这类平台不是人，它把 agent 当子进程拉起来，命�
 
     run-agent.exe --baseurl https://bench.xxx/model/v1 --key <token> prompt "题目"
 
-这里锁住三件事：参数怎么解析、token 里的模型名怎么读、stdout 是否只有答案。
+这里锁住四件事：参数怎么解析、token 里的模型名怎么读、stdout 的结果块长得对不对、
+轨迹文件是否满足平台那套严格校验。
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import json
 import sys
+from pathlib import Path
 
 import pytest
 
 from dsh_mini import headless
+from dsh_mini.core.session import Session
+
+#: 平台只认这些字段，多一个都会判 output_error
+TRACE_FIELDS = {"seq", "turn", "time", "role", "content", "name", "arguments", "result"}
 
 
 def _token(payload: str) -> str:
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=") + ".sig"
+
+
+def _parse_block(stdout: str) -> dict:
+    start = stdout.index("<hb_result>") + len("<hb_result>")
+    end = stdout.index("</hb_result>")
+    return json.loads(stdout[start:end])
+
+
+def _records(trace_path: str) -> list[dict]:
+    return [json.loads(line) for line in Path(trace_path).read_text(encoding="utf-8").splitlines()]
 
 
 def test_parse_benchmark_style_argv():
@@ -77,6 +94,42 @@ def test_main_prints_only_answer_for_benchmark_argv(capsys):
     assert "离线" in captured.out or "演示" in captured.out
 
 
+def test_main_prints_result_block_with_answer_outputs_and_trace(capsys, tmp_path, monkeypatch):
+    """平台要的是 ``<hb_result>{answer,outputs,trace}</hb_result>``，不是裸答案。"""
+    monkeypatch.setenv("DSH_AGENT_CWD", str(tmp_path))
+
+    code = headless.main(["prompt", "你好", "-p", "minimal", "--offline"])
+
+    assert code == 0
+    result = _parse_block(capsys.readouterr().out)
+    assert set(result) == {"answer", "outputs", "trace"}
+    assert result["answer"].strip()
+    assert result["outputs"] == []
+
+    trace = Path(result["trace"])
+    assert trace.is_absolute() and trace.name == "trace.jsonl" and trace.exists()
+    assert trace.parent == tmp_path
+
+    records = _records(result["trace"])
+    assert [record["seq"] for record in records] == list(range(len(records)))
+    assert {record["role"] for record in records} <= {"system", "user", "assistant", "tool"}
+    assert any(record["role"] == "user" for record in records)
+    assert records[-1]["role"] == "assistant" and records[-1]["content"]
+    assert all(set(record) <= TRACE_FIELDS for record in records)
+
+
+def test_main_plain_flag_prints_only_answer(capsys, monkeypatch):
+    """人用的场景（``dsh-mini ask``）加 --plain，stdout 就只剩答案。"""
+    monkeypatch.setenv("DSH_AGENT_CWD", str(Path.cwd()))
+
+    code = headless.main(["prompt", "你好", "-p", "minimal", "--offline", "--plain"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "<hb_result>" not in out
+    assert out.strip()
+
+
 def test_main_reads_question_from_stdin(capsys, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO("你好".encode("utf-8")), encoding="utf-8"))
 
@@ -95,6 +148,96 @@ def test_main_without_question_exits_with_2(capsys, monkeypatch):
 
 def test_main_reports_bad_preset(capsys):
     assert headless.main(["问题", "-p", "nope", "--offline"]) == 2
+
+
+def test_build_trace_records_tool_call_and_strips_signed_links():
+    session = Session(system_prompt="系统提示")
+    session.add_user("看图 ![附件 1](https://bench.example/assets/a.png?ticket=TICKET123) 再回答")
+    session.add_assistant(
+        "",
+        [{"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "牛来"}'}}],
+    )
+    session.add_tool("call_1", "搜索后端: baidu-mobile，共 5 条结果")
+
+    records = headless.build_trace(session, answer="牛来是电影梗")
+
+    assert [record["seq"] for record in records] == [0, 1, 2, 3]
+    assert [record["role"] for record in records] == ["system", "user", "tool", "assistant"]
+    assert records[0]["turn"] == 0 and records[1]["turn"] == 1  # 首轮前的系统提示用 0
+    assert records[1]["content"] == "看图 [附件 1] 再回答"  # 带签名的链接被抹掉
+    assert records[2]["name"] == "web_search"
+    assert records[2]["arguments"] == {"query": "牛来"}
+    assert "baidu-mobile" in records[2]["result"]
+    assert records[3]["content"] == "牛来是电影梗"  # 最终答案补一条 assistant
+    assert all(set(record) <= TRACE_FIELDS for record in records)
+    assert "ticket" not in json.dumps(records, ensure_ascii=False)
+
+
+def test_build_trace_scrubs_one_time_token():
+    session = Session(system_prompt="")
+    session.add_user("token 是 abc.def 的题")
+
+    records = headless.build_trace(session, secret="abc.def")
+
+    assert records[0]["content"] == "token 是 *** 的题"
+
+
+def test_build_trace_falls_back_to_question_and_answer():
+    """会话里什么都没有（模型没跑起来）也得凑出 user + assistant 两条。"""
+    session = Session(system_prompt="")
+
+    records = headless.build_trace(session, question="问题", answer="答案")
+
+    assert [record["role"] for record in records] == ["user", "assistant"]
+    assert records[0]["content"] == "问题" and records[1]["content"] == "答案"
+    assert [record["seq"] for record in records] == [0, 1]
+
+
+def test_write_trace_returns_absolute_path(tmp_path):
+    session = Session(system_prompt="")
+    session.add_user("你好")
+
+    path = headless.write_trace(session, answer="你好", directory=tmp_path)
+
+    assert Path(path).is_absolute()
+    assert Path(path).parent == tmp_path
+    assert _records(path)[0]["role"] == "user"
+
+
+def test_dump_result_writes_question_answer_and_trace(tmp_path, monkeypatch):
+    """``DSH_AGENT_DUMP`` 打开时把题面 / 答案 / 轨迹留一份（attempt 目录会被删）。"""
+    from dsh_mini.core.session import Session as _Session
+
+    monkeypatch.setenv("DSH_AGENT_DUMP", str(tmp_path / "dump"))
+    monkeypatch.setenv("DSH_AGENT_CWD", str(tmp_path))
+    session = _Session(system_prompt="")
+    session.add_user("看图 ![附件 1](https://bench.example/a.png?ticket=SECRET) 再答")
+
+    trace_path = headless.write_trace(session, answer="答案", directory=tmp_path)
+    dumped = headless.dump_result("看图 ![附件 1](https://bench.example/a.png?ticket=SECRET) 再答", "答案", trace_path, secret="k-1")
+
+    assert dumped is not None and dumped.exists()
+    payload = json.loads(dumped.read_text(encoding="utf-8"))
+    assert payload["answer"] == "答案"
+    assert "[附件 1]" in payload["question"] and "SECRET" not in payload["question"]
+    assert payload["trace_jsonl"].strip().startswith("{")
+
+
+def test_dump_result_is_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("DSH_AGENT_DUMP", raising=False)
+
+    assert headless.dump_result("问题", "答案", "") is None
+
+
+def test_format_result_has_exactly_three_fields():
+    block = headless.format_result("答案", "C:\\work\\trace.jsonl")
+
+    assert block.startswith("<hb_result>") and block.endswith("</hb_result>")
+    assert json.loads(block.split("\n")[1]) == {
+        "answer": "答案",
+        "outputs": [],
+        "trace": "C:\\work\\trace.jsonl",
+    }
 
 
 @pytest.mark.parametrize("raw", ["8", "0", "abc", None])

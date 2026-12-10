@@ -194,6 +194,87 @@ python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-
 配套：`presets.py`（插件清单 + 每插件配置）、`cli.py`（typer）、`tui.py`（rich + prompt_toolkit）。
 界面截图：`docs/screenshots/lab3-tui.png`（由 `scripts/demo_lab3.py` 离线录制生成）。
 
+## 接入 harness-bench（评测平台的真实协议）
+
+平台把 agent 当子进程拉起，命令行固定 6 个参数：
+
+```bat
+run-agent.exe --baseurl <模型地址> --key <一次性凭据> prompt "<完整提示词>"
+```
+
+> **为什么必须是 `.exe` 而不是 `.cmd`**：题目的附件是**另起几行**拼在 prompt 后面的 ——
+> `prompt "题干…\n![附件 1](https://…/assets/…?ticket=…)"`。cmd.exe 解析批处理时把
+> 换行当成命令分隔符，`%*` 会把第一行之后的内容整段丢掉，agent 只拿到半道题。
+> 实测（`run-agent.cmd` 与 `run-agent.exe` 各跑一遍同样的题面）：
+> `.cmd` 收到的题面是 `…分别是什么？`，`.exe` 收到的是 `…分别是什么？\n[附件 1]`。
+> 所以平台里注册的可执行文件请填 `run-agent.exe`（`run-agent.cmd` 只留给人手动演示用）。
+
+**答案不是裸 stdout**。按站点 `#docs/agent` 的规定，必须在 stdout 里输出一个结果块
+（标记外的日志会被忽略，也可以整段只输出纯 JSON）：
+
+```
+<hb_result>
+{"answer": "42", "outputs": [], "trace": "C:\\Users\\…\\attempt-xxx\\work\\trace.jsonl"}
+</hb_result>
+```
+
+- `answer`：最终答案字符串，评测方只认这个字段；
+- `outputs`：产物文件数组，没有文件就填 `[]`；有文件时每项是 `{"path": …, "content": "一句话简介"}`；
+- `trace`：本机轨迹文件的**绝对路径**，UTF-8 JSONL，每行一条消息或工具调用：
+
+```jsonl
+{"seq": 0, "turn": 0, "time": 1796873563388, "role": "system", "content": "…"}
+{"seq": 1, "turn": 1, "time": 1796873563388, "role": "user", "content": "…"}
+{"seq": 2, "turn": 1, "time": 1796873563388, "role": "tool", "name": "web_search", "arguments": {"query": "…"}, "result": "…"}
+{"seq": 3, "turn": 1, "time": 1796873563388, "role": "assistant", "content": "…"}
+```
+
+校验很严：字段名大小写敏感、不能多字段、`seq` 从 0 连续、`turn` 从 1 起（首轮前的系统提示用 0）、
+不能有空行、`trace` 必须是绝对路径。任何一条不合格，这一题直接记 `output_error`（0 分）。
+`headless.py` 里的 `build_trace()` / `format_result()` / `write_trace()` 就是干这个的。
+
+两条脱敏规则也一并落实了：提示词里的附件（`![附件 1](https://…?ticket=…)`）在轨迹里只留编号，
+一次性凭据会替换成 `***`。
+
+### 附件：图片要真的读进来
+
+题目里的索引卡 / 索引图是**图片**，题干只说「根据附件里的任务索引卡…」，不读图根本没法确定问的是哪件事。
+`core/attachments.py` 在跑主循环前做三件事：
+
+1. 把 `![附件 N](…)` / `[附件 N](…)` 解析出来，题面里换回 `[附件 N]`（带签名的 ticket 不留在题面、更不留在轨迹）；
+2. 用 httpx 下载到本题工作目录的 `attachments/` 下（文本类附件直接把内容读进题面）；
+3. 图片走**一次**视觉调用（`image_url` + `data:` URL），把图里的文字读成纯文本拼回题面。
+
+模型不支持图片、下载失败、附件过大都只降级不报错：题面里会写明「视觉模型没能读出附件图片」，
+系统提示词第 9 条要求 agent 这时用题面线索继续检索，而不是回一句「没有收到附件」。
+本地自测：
+
+```bat
+python -m pytest tests/test_attachments.py -q
+```
+
+### 跑一轮 websearch-bench
+
+```bat
+REM 想复盘就把每题题面 / 答案 / 轨迹留一份（默认关）
+set DSH_AGENT_DUMP=%TEMP%\hbdump
+
+harness-bench.exe run --data-id websearch-bench@v1 --rerun -- D:\dsh-mini-main\run-agent.exe
+```
+
+`--rerun` 新开一轮（旧记录留着），`--resume <run_id>` 续跑未交齐的那一轮。
+注意续跑用的是**当初记下的可执行文件**，所以第一轮就该用 `run-agent.exe`，
+否则续跑还是会走 `.cmd` 的截断老路。
+
+写完在本地空目录自测（`trace.jsonl` 会落在当前目录）：
+
+```bat
+cd %TEMP%\hbwork
+D:\dsh-mini-main\run-agent.exe --offline prompt "你好"
+```
+
+正常应当看到 `<hb_result>…</hb_result>`、退出码 0，并且目录里多出一个 `trace.jsonl`。
+
 ## 联网能力：web_search / web_fetch —— 纯插件接入，core 零改动
 
 新增能力只动了三处，全在插件层：

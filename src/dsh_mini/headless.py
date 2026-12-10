@@ -6,12 +6,31 @@
     run-agent.exe --baseurl https://bench.xxx/model/v1 --key <一次性 token> prompt "题目"
 
 于是这里刻意 **不经过 typer / Click**：参数自己扫一遍，平台多传、少传、改大小写
-都不会蹦出 ``No such option``；题目既可以从 ``prompt "…"`` 后面取，也可以从标准
-输入读。约定：
+都不会蹦出 ``No such option``。
 
-- stdout：只输出最终答案（评测方打分的就这一行）；
+平台要求的标准输出（见站点 ``#docs/agent``）不是纯答案，而是一个结果块：
+
+    <hb_result>
+    {"answer": "42", "outputs": [], "trace": "C:\\...\\work\\trace.jsonl"}
+    </hb_result>
+
+- ``answer``：最终答案字符串（评测方打分的就这个字段）；
+- ``outputs``：产物文件数组，没有产物就填 ``[]``；
+- ``trace``：本机轨迹文件的 **绝对路径**，UTF-8 JSONL，每行一条消息/工具调用，
+  至少一条记录；文件缺失、空行、字段不合格都会被判 ``output_error``。
+
+约定：
+
+- stdout：结果块（``--plain`` 时退化成只有答案，方便人看）；
 - stderr：工具调用过程（``--trace``）与错误，随便看；
 - 退出码：0 = 正常作答；2 = 根本没拿到题目。
+
+附件（``![附件 1](https://…/assets/…?ticket=…)``）在轨迹里只保留编号，
+临时凭据也一律不落盘 —— 这是平台明确要求的两条「脱敏」规则。
+
+附件本身要读：``core/attachments.py`` 会先把图片下载下来、用模型做一次视觉调用
+把图里的文字读成纯文本拼回题面（题干往往只说「根据附件里的索引卡…」），
+读不出来时只降级、不拒答。
 
 模型通道优先用 ``--baseurl`` / ``--key``（平台发的临时通道，token 消耗才算在榜单上），
 没给就回落到 ``.env`` 里的 ``DEEPSEEK_BASE_URL`` / ``DEEPSEEK_API_KEY``。
@@ -20,19 +39,34 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+import re
 import sys
+import time
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from rich.console import Console
 
 from .core.agent import Agent
+from .core.attachments import prepare_question
 from .core.llm import DeepSeekModel, LLMError, OfflineModel
 from .core.plugin import PluginError, Runtime
 from .plugins import PLUGIN_CATALOG
 from .presets import get_preset
 
-__all__ = ["main", "parse_argv", "model_from_key"]
+__all__ = ["build_trace", "format_result", "main", "model_from_key", "parse_argv", "strip_links"]
+
+#: 平台用一对标记包住最终 JSON，标记外的日志会被忽略
+_HB_OPEN = "<hb_result>"
+_HB_CLOSE = "</hb_result>"
+
+#: Markdown 链接/图片：``![附件 1](https://…?ticket=…)`` → ``[附件 1]``
+_MD_LINK = re.compile(r"!?\[([^\]\n]{0,80})\]\((?:[^()\n]|\([^()\n]*\))*\)")
+
+#: 轨迹文件名字（平台只要求扩展名是 .jsonl，名字自定）
+TRACE_NAME = "trace.jsonl"
 
 
 # 后面跟一个值的开关（统一转小写比较，兼容 --base-url / --baseurl 等写法）
@@ -59,7 +93,7 @@ _VALUE_FLAGS = {
 _QUESTION_FLAGS = {"prompt", "--prompt", "--question", "--task", "-q", "--query"}
 
 # 不需要值的开关
-_BOOL_FLAGS = {"--offline": "offline", "--trace": "trace"}
+_BOOL_FLAGS = {"--offline": "offline", "--trace": "trace", "--plain": "plain"}
 
 
 def model_from_key(key: Optional[str]) -> Optional[str]:
@@ -96,6 +130,7 @@ def parse_argv(argv: Sequence[str]) -> dict[str, Any]:
         "timeout": None,
         "offline": False,
         "trace": False,
+        "plain": False,
         "stdin": False,
         "ignored": [],
     }
@@ -163,6 +198,169 @@ def _positive_int(value: Any, fallback: int) -> int:
     return number if number > 0 else fallback
 
 
+def strip_links(text: str) -> str:
+    """Markdown 链接只留文字：``![附件 1](https://…?ticket=…)`` → ``[附件 1]``。
+
+    平台明确要求轨迹里省略带签名的临时链接（那串 ticket 等同于凭据）。
+    """
+    return _MD_LINK.sub(lambda match: f"[{match.group(1)}]", text or "")
+
+
+def _scrub(text: str, secret: Optional[str]) -> str:
+    """轨迹里不能出现一次性凭据。"""
+    out = strip_links(text)
+    if secret:
+        out = out.replace(secret, "***")
+    return out
+
+
+def _tool_result_text(content: Any, limit: int = 4000) -> str:
+    """工具结果压成一行短文本：平台只要求能看懂，不需要全文。"""
+    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    text = " ".join(str(text).split())
+    return text[:limit]
+
+
+def build_trace(
+    session: Any,
+    question: str = "",
+    answer: str = "",
+    secret: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """把会话整理成平台要求的轨迹记录（一条消息 / 一次工具调用一行）。
+
+    字段固定为 ``seq`` / ``turn`` / ``time`` / ``role`` / ``content``（工具行换成
+    ``name`` / ``arguments`` / ``result``），多一个字段都会被平台判不合格。
+    """
+    now = int(time.time() * 1000)
+    records: list[dict[str, Any]] = []
+    turn = 0
+
+    def push(**fields: Any) -> None:
+        records.append({"seq": len(records), "turn": turn, "time": now, **fields})
+
+    system = _scrub(getattr(session, "system_prompt", "") or "", secret).strip()
+    if system:
+        push(role="system", content=system)
+
+    tool_index: dict[str, int] = {}
+    messages = getattr(session, "raw", None)
+    if callable(messages):  # Session.raw() 是方法，不是属性
+        messages = messages()
+    for message in messages or []:
+        role = getattr(message, "role", "")
+        content = _scrub(getattr(message, "content", "") or "", secret)
+        if role == "user":
+            turn += 1
+            push(role="user", content=content)
+        elif role == "assistant":
+            if content.strip():
+                push(role="assistant", content=content)
+            for call in getattr(message, "tool_calls", None) or []:
+                function = call.get("function") or {}
+                raw_arguments = function.get("arguments") or "{}"
+                try:
+                    arguments = json.loads(raw_arguments)
+                except (TypeError, ValueError):
+                    arguments = {"raw": _scrub(str(raw_arguments), secret)}
+                push(role="tool", name=str(function.get("name") or ""), arguments=arguments, result="")
+                tool_index[str(call.get("id") or "")] = len(records) - 1
+        elif role == "tool":
+            index = tool_index.get(str(getattr(message, "tool_call_id", "") or ""))
+            if index is not None:
+                records[index]["result"] = _scrub(_tool_result_text(content), secret)
+
+    # 兜底：平台要求至少一条记录，且要有 user/assistant 的骨架
+    if not any(record.get("role") == "user" for record in records):
+        turn = 1
+        records.insert(0, {"seq": 0, "turn": 1, "time": now, "role": "user", "content": _scrub(question, secret)})
+        for index, record in enumerate(records):
+            record["seq"] = index
+    if not any(record.get("role") == "assistant" and record.get("content") for record in records):
+        records.append(
+            {
+                "seq": len(records),
+                "turn": max(turn, 1),
+                "time": now,
+                "role": "assistant",
+                "content": _scrub(answer, secret),
+            }
+        )
+    return records
+
+
+def _trace_dir() -> Path:
+    """轨迹写到平台给的临时工作目录（runner 会把 cwd 设成那里）。"""
+    for candidate in (os.environ.get("DSH_AGENT_CWD"), os.getcwd()):
+        if not candidate:
+            continue
+        directory = Path(candidate)
+        if directory.is_dir():
+            return directory
+    return Path.cwd()
+
+
+def write_trace(
+    session: Any,
+    question: str = "",
+    answer: str = "",
+    secret: Optional[str] = None,
+    directory: Optional[Path] = None,
+) -> str:
+    """写出 ``trace.jsonl`` 并返回绝对路径；写不出来就退到临时目录。"""
+    records = build_trace(session, question, answer, secret)
+    body = "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n"
+    for target in (directory or _trace_dir(), Path(os.environ.get("TEMP") or ".")):
+        path = Path(target) / TRACE_NAME
+        try:
+            path.write_text(body, encoding="utf-8")
+        except OSError:
+            continue
+        return str(path.resolve())
+    return ""
+
+
+def dump_result(question: str, answer: str, trace_path: str, secret: Optional[str] = None) -> Optional[Path]:
+    """``DSH_AGENT_DUMP=<dir>`` 时把这一题的原样留档（题面 / 答案 / 轨迹）。
+
+    平台的 attempt 目录交卷后立刻删除，想复盘「平台到底给了什么题、我们答了什么」
+    只能自己留一份。默认关闭，评测时在启动 Runner 的终端里设环境变量即可：
+
+    ``set DSH_AGENT_DUMP=%TEMP%\\hbdump``
+    """
+    directory = os.environ.get("DSH_AGENT_DUMP")
+    if not directory:
+        return None
+    try:
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        trace_text = ""
+        if trace_path:
+            try:
+                trace_text = Path(trace_path).read_text(encoding="utf-8")
+            except OSError:
+                trace_text = ""
+        payload = {
+            "time": int(time.time() * 1000),
+            "question": _scrub(question, secret),
+            "answer": answer,
+            "trace": trace_path,
+            "trace_jsonl": trace_text,
+        }
+        path = target / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+def format_result(answer: str, trace_path: str, outputs: Optional[list[dict[str, Any]]] = None) -> str:
+    """平台只认这一个块：三个字段都必填，``outputs`` 没有产物就是空数组。"""
+    payload = {"answer": answer, "outputs": outputs or [], "trace": trace_path}
+    return f"{_HB_OPEN}\n{json.dumps(payload, ensure_ascii=False)}\n{_HB_CLOSE}"
+
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """跑一轮：读题 → 装配 → 作答 → 打印。返回进程退出码。"""
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -222,6 +420,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"题目={question[:80]}[/dim]"
             )
 
+        # 题面里的 ![](https://…) 是平台发的附件：先下载 + 让模型读图，再拼回题面。
+        # 失败也不影响作答：最差情况下题面里会写明「附件没读出来」。
+        if not options["offline"]:
+            try:
+                question = prepare_question(llm, question, directory=_trace_dir() / "attachments")
+            except Exception as exc:  # noqa: BLE001 - 附件处理是增强，不是前置条件
+                err.print(f"[yellow]附件处理失败：{type(exc).__name__}: {exc}[/yellow]")
+
         agent = Agent(
             model=llm,
             session=runtime.services["session"],
@@ -246,7 +452,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             answer = f"（本轮没有拿到答案：{type(exc).__name__}）"
 
         text = (answer or "").strip() or "（模型没有给出内容）"
-        sys.stdout.write(text + "\n")
+        if options["plain"]:
+            sys.stdout.write(text + "\n")
+        else:
+            trace_path = write_trace(agent.session, question, text, secret=api_key)
+            if options["trace"]:
+                err.print(f"[dim]trace={trace_path}[/dim]")
+            dumped = dump_result(question, text, trace_path, secret=api_key)
+            if dumped is not None and options["trace"]:
+                err.print(f"[dim]dump={dumped}[/dim]")
+            sys.stdout.write(format_result(text, trace_path) + "\n")
         sys.stdout.flush()
         return 0
     finally:

@@ -31,6 +31,9 @@ internal static class Program
         psi.Arguments = command.ToString();
         psi.WorkingDirectory = dir;
         psi.UseShellExecute = false;   // 关键：子进程直接继承 stdin/stdout/stderr
+        // 平台把工作目录设成这一题的临时目录：记住它，轨迹和附件都往那儿写
+        // （WorkingDirectory 被改成仓库根目录后，光靠 %CD% 就拿不回来了）
+        psi.EnvironmentVariables["DSH_AGENT_CWD"] = Environment.CurrentDirectory;
         psi.EnvironmentVariables["PYTHONUTF8"] = "1";
         psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
         string inherited = Environment.GetEnvironmentVariable("PYTHONPATH");

@@ -1,4 +1,4 @@
-"""实验四自检 / 演示：agent 循环真的会去调 web_search 和 web_fetch。
+"""实验四自检 / 演示：agent 循环真的会去调 web_search、web_fetch 和 web_images。
 
 不需要 API Key：模型用 OfflineModel（规则触发工具），工具走真实网络，
 所以能验证「L4 的插件接入 → 工具注册 → 模型决策 → 执行 → 回灌」整条链路。
@@ -26,6 +26,7 @@ from dsh_mini.presets import get_preset  # noqa: E402
 QUESTIONS = [
     "帮我搜索一下 deepseek harness 是什么",
     "抓取 https://example.com 看看写了什么",
+    "奶娃闪身步的 gif 给我个链接",
 ]
 
 

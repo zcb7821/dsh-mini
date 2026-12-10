@@ -153,11 +153,12 @@ def ask_command(
     """无人值守模式：一个问题进，一段答案出（stdout 只有最终答案）。
 
     真正的实现在 :mod:`dsh_mini.headless` —— 那边不经过 Click，所以评测平台传
-    ``--baseurl … --key … prompt "题目"`` 这种参数也能吃下；这里只是给人用的窄入口。
+    ``--baseurl … --key … prompt "题目"`` 这种参数也能吃下；这里只是给人用的窄入口，
+    所以固定加 ``--plain``（只出答案，不套平台的 ``<hb_result>`` 结果块）。
     """
     from .headless import main as headless_main
 
-    argv = [question, "--preset", preset, "--max-steps", str(max_steps)]
+    argv = [question, "--preset", preset, "--max-steps", str(max_steps), "--plain"]
     if model:
         argv += ["--model", model]
     if offline:
