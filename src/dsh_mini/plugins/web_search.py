@@ -49,7 +49,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from ..core.plugin import Context, Plugin
-from ..core.text import clean_query, expand_query, polish_query, score_overlap
+from ..core.text import clean_query, expand_query, looks_like_block_page, polish_query, score_overlap
 
 __all__ = [
     "MOBILE_UA",
@@ -169,30 +169,8 @@ def _unwrap_toutiao(url: str) -> str:
     return inner[0] if inner else outer[0]
 
 
-#: 验证码 / 反爬页的特征：出现这些就说明这个入口废了，换下一个，别硬解析。
-_CAPTCHA_MARKERS = (
-    "百度安全验证",
-    "安全验证码",
-    "访问异常页面",
-    "请输入验证码",
-    "wappass",
-    "seccaptcha",
-    "验证身份",
-)
-
-
-def _looks_like_captcha(html: str) -> bool:
-    """页面是不是验证码页？
-
-    百度 / 360 / 搜狗的验证页只有 1~5 KB，标题里就写着「安全验证」；小的页面上再补一个
-    ``captcha`` 兜底。大页面里出现 ``captcha`` 往往是正常站点的脚本，不算。
-    """
-    if not html:
-        return False
-    head = html[:3000]
-    if any(marker in head for marker in _CAPTCHA_MARKERS):
-        return True
-    return len(html) < 20000 and "captcha" in head.lower()
+#: 验证码 / 反爬页的判定与 ``core.text`` 共用一份实现（``web_fetch`` 也要用）。
+_looks_like_captcha = looks_like_block_page
 
 
 def _resolve_links(client: httpx.Client, hits: list[SearchHit]) -> list[SearchHit]:
@@ -447,6 +425,42 @@ def parse_so360_mobile(html: str, limit: int = 5) -> list[SearchHit]:
         if len(hits) >= limit:
             break
     return hits
+
+
+#: 同一轮里搜到第几次之后开始提醒「别再翻了，先作答」。
+_REPEAT_REMIND_AFTER = 5
+
+#: 关键词归一化：只留字母 / 数字 / 汉字，模型把标点、空格改一改不算新查询。
+_KEY_NOISE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+#: 两条查询互相「包含」到这个比例就当作同一件事（同义措辞重搜在实测里最常见）。
+_REPEAT_COVERAGE = 0.75
+
+
+def _key(query: str) -> str:
+    return _KEY_NOISE.sub("", (query or "").lower())
+
+
+def _remember(issued: dict[str, tuple[int, str]], query: str) -> tuple[int, str] | None:
+    """这条查询刚才搜过吗？搜过就返回 (第几次搜索, 上次的回灌文本)。
+
+    只看**双向覆盖率**都够高的查询：``北京中轴线 编号 1714`` 和
+    ``北京中轴线 编号 1714 考工记`` 是同一件事（模型加了个词换个说法），
+    而 ``北京中轴线 编号`` 和 ``北京中轴线 列入年份`` 是两件事，不能拦。
+    """
+    key = _key(query)
+    if not key:
+        return None
+    if key in issued:
+        return issued[key]
+    if len(key) < 6:
+        return None
+    for other, value in issued.items():
+        if len(other) < 6:
+            continue
+        if score_overlap(other, key) >= _REPEAT_COVERAGE and score_overlap(key, other) >= _REPEAT_COVERAGE:
+            return value
+    return None
 
 
 def _tidy_toutiao_url(url: str) -> str:
@@ -730,17 +744,23 @@ class WebSearchPlugin(Plugin):
 
     def apply(self, ctx: Context) -> None:
         proxy = ctx.get_config("proxy") or os.getenv("DSH_MIN_PROXY") or None
-        client = httpx.Client(
+        injected = ctx.get_config("client")  # 测试注入点：给个 MockTransport client 就不联网
+        client = injected or httpx.Client(
             # 连接阶段快速失败（5s），避免某个后端被墙时整轮等满超时
             timeout=httpx.Timeout(float(ctx.get_config("timeout", 20)), connect=5.0),
             follow_redirects=True,
             proxy=proxy,
             headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
         )
-        ctx.on_dispose(client.close)
+        if injected is None:
+            ctx.on_dispose(client.close)
         tavily_key = ctx.get_config("tavily_api_key") or os.getenv("TAVILY_API_KEY")
         serper_key = ctx.get_config("serper_api_key") or os.getenv("SERPER_API_KEY")
         default_limit = int(ctx.get_config("limit", 5))
+        # 同一轮里搜过的查询 → 上次的结果。模型查不到时会不停换措辞重搜同一件事，
+        # 十几轮下来预算全烧在重复检索上（实测有一题连发 17 次搜索，最后还是没查到）。
+        issued: dict[str, str] = {}
+        calls = {"count": 0}
 
         @ctx.tool(
             name="web_search",
@@ -758,5 +778,22 @@ class WebSearchPlugin(Plugin):
             },
         )
         def web_search(query: str, limit: int = 0) -> str:
-            return search(client, query, limit or default_limit, tavily_key, serper_key)
+            calls["count"] += 1
+            seen = _remember(issued, query)
+            if seen is not None:
+                number, cached = seen
+                return (
+                    f"（这条查询和第 {number} 次搜索几乎一样，直接复用上次的结果，没有再发请求）\n"
+                    f"{cached}\n\n"
+                    "别再用同义措辞重搜同一件事了：要么换一个完全不同的角度（换语言 / 换站点 / "
+                    "换要查的那一项），要么就用现有结果作答，查不到的项写「未查证」。"
+                )
+            text = search(client, query, limit or default_limit, tavily_key, serper_key)
+            issued[_key(query)] = (calls["count"], text)
+            if calls["count"] >= _REPEAT_REMIND_AFTER:
+                text += (
+                    f"\n\n（本轮已经搜索 {calls['count']} 次，时间预算很紧："
+                    "现有结果够用就直接作答，别为了凑齐细节反复搜。）"
+                )
+            return text
 

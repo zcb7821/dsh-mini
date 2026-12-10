@@ -19,6 +19,7 @@ __all__ = [
     "INTENT_NOISE",
     "clean_query",
     "expand_query",
+    "looks_like_block_page",
     "looks_like_sentence",
     "polish_query",
     "score_overlap",
@@ -138,6 +139,32 @@ def looks_like_sentence(text: str) -> bool:
     """判断查询是不是「一整句话」（是的话才值得清洗）。"""
     low = (text or "").lower()
     return any(hint in low for hint in _SENTENCE_HINTS)
+
+
+#: 验证码 / 反爬页的特征：出现这些就说明这一页拿不到正文，别再解析、也别再撞同一个站。
+_BLOCK_MARKERS = (
+    "百度安全验证",
+    "安全验证码",
+    "访问异常页面",
+    "请输入验证码",
+    "wappass",
+    "seccaptcha",
+    "验证身份",
+)
+
+
+def looks_like_block_page(html: str) -> bool:
+    """这页是不是验证码 / 反爬页？（搜索后端和网页抓取共用同一套判断）
+
+    百度 / 360 / 搜狗的验证页只有 1~5 KB，标题里就写着「安全验证」；小页面再补一个
+    ``captcha`` 兜底。大页面里出现 ``captcha`` 往往是正常站点的脚本，不算。
+    """
+    if not html:
+        return False
+    head = html[:3000]
+    if any(marker in head for marker in _BLOCK_MARKERS):
+        return True
+    return len(html) < 20000 and "captcha" in head.lower()
 
 
 def polish_query(text: str) -> str:

@@ -12,6 +12,7 @@ from dsh_mini.plugins.web_search import (
     SearchBlocked,
     _looks_like_captcha,
     _needs_news,
+    _remember,
     parse_baidu_mobile,
     parse_baidu_news,
     parse_bing,
@@ -546,6 +547,40 @@ def test_search_flags_results_that_do_not_match_query():
     assert "重合度" in result
 
 
+def test_remember_flags_reworded_repeat_but_not_a_new_angle():
+    """同义措辞重搜要拦住（复用上次结果），换一个查的维度不能拦。"""
+    issued = {"北京中轴线编号1714": (1, "上次的结果")}
+
+    assert _remember(issued, "北京中轴线 编号 1714 考工记") == (1, "上次的结果")
+    assert _remember(issued, "北京中轴线，编号：1714") == (1, "上次的结果")  # 只改了标点
+    assert _remember(issued, "北京中轴线 列入年份") is None
+    assert _remember(issued, "OSIRIS-REx 8:52 MDT Utah") is None
+
+
+def test_web_search_tool_serves_repeat_from_cache_without_request():
+    """工具层重复查询不再发请求：直接把上次结果和「换角度」的提示回灌。"""
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+
+    runtime = Runtime(PLUGIN_CATALOG)
+    runtime.load("session")
+    runtime.load("web_search", {"client": make_client(handler)})
+    tool = runtime.tools.get("web_search")
+
+    first = tool.run({"query": "喝大水 睡大觉 练薄肌 刷屏"})
+    second = tool.run({"query": "喝大水 睡大觉 练薄肌 刷屏 出处"})
+
+    assert first.ok and second.ok
+    assert "几乎一样" in second.content
+    assert "https://baijiahao.baidu.com/s?id=1" in second.content  # 上次结果复用
+    assert len(requests) == 1
+
+    runtime.dispose()
+
+
 def test_search_resolves_so360_redirect_links():
     """360 的 /link?m=... 是 JS 跳转页，要还原成真实地址再交给模型。"""
     redirect_html = (
@@ -604,6 +639,23 @@ def test_fetch_page_returns_body_with_final_url():
 
     assert "URL: https://example.com/page" in result
     assert "正文内容。" in result
+
+
+def test_fetch_page_turns_captcha_redirect_into_actionable_hint():
+    """百家号 / 知乎 会 302 到 wappass 验证码页：200 但正文是验证页，不能当内容回灌。"""
+    client = make_client(
+        lambda request: httpx.Response(
+            200,
+            text="<html><head><title>百度安全验证</title></head><body>请输入验证码</body></html>",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+
+    result = fetch_page(client, "https://baijiahao.baidu.com/s?id=1874580382344576140")
+
+    assert "验证码" in result
+    assert "web_search" in result  # 明确指向下一步动作
+    assert "请输入验证码" not in result  # 验证页正文没有被当成文章内容
 
 
 def test_fetch_page_turns_403_into_actionable_hint():

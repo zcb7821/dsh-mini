@@ -15,6 +15,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from ..core.plugin import Context, Plugin
+from ..core.text import looks_like_block_page
 from .web_images import extract_images
 
 __all__ = ["WebFetchPlugin", "extract_text", "fetch_page"]
@@ -55,6 +56,21 @@ def _status_hint(url: str, exc: "httpx.HTTPStatusError") -> str:
     return _BLOCKED_HINT.format(url=url, code=code, topic=topic)
 
 
+def _captcha_hint(url: str, final_url: str) -> str:
+    """抓到的是验证码页（常见于百家号 / 知乎：跳转到 wappass、seccaptcha）。
+
+    这种页 HTTP 是 200，正文却只有一个「百度安全验证」，直接回灌给模型等于喂噪声，
+    而且它会以为「页面没内容」再抓一遍同一个站。
+    """
+    topic = url.split("//")[-1].split("?")[0][:80]
+    return (
+        f"抓取失败：{url} 被跳到了验证码页（{final_url}），正文拿不到。\n"
+        "这个站在拦机器人，别再抓它的其他页面。改走这两条：\n"
+        f"1) 用 web_search 搜「{topic}」，关键数字 / 年份常常直接写在摘要里；\n"
+        "2) 搜同一条内容的转载页（搜狐 / 网易 / 新浪 / 澎湃 / 头条）再抓那个页面。"
+    )
+
+
 
 def extract_text(html: str, max_chars: int = 6000) -> str:
     """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）。"""
@@ -93,6 +109,8 @@ def fetch_page(
     content_type = response.headers.get("content-type", "")
     if "html" not in content_type and "text" not in content_type and content_type:
         raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text）")
+    if looks_like_block_page(response.text):
+        return _captcha_hint(url, str(response.url))
     body = extract_text(response.text, max_chars)
     text = f"URL: {response.url}\n\n{body}"
     if include_images:
