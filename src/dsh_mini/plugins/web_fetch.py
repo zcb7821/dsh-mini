@@ -27,6 +27,34 @@ USER_AGENT = (
 
 _NOISE = ("script", "style", "noscript", "nav", "footer", "header", "aside", "form", "iframe", "svg")
 
+#: 站点明确拒绝抓取时给模型的话。真实查询里 403 基本集中在知乎 / 小红书 / 百度百科 /
+#: UNESCO 这类反爬站，模型看到一句「HTTPStatusError: 403」只会换个 URL 再撞一次，
+#: 白白烧掉一步；告诉他改搜摘要，往往一次就能拿到数字。
+_BLOCKED_HINT = (
+    "抓取失败：{url} 返回 {code}（站点拒绝抓取，通常要登录或有反爬）。\n"
+    "不要再用这个地址重试，也不要猜它的其他路径。改走这两条：\n"
+    "1) 用 web_search 搜「{topic}」，答案（数字 / 年份 / 人名）经常直接写在搜索结果摘要里；\n"
+    "2) 搜同一条消息的转载页（搜狐 / 网易 / 新浪 / 百家号 / 澎湃）再抓那个页面。"
+)
+
+
+def _status_hint(url: str, exc: "httpx.HTTPStatusError") -> str:
+    """把 4xx/5xx 翻译成「下一步该干什么」，而不是把异常原样抛给模型。"""
+    code = exc.response.status_code
+    if code == 404:
+        return (
+            f"抓取失败：{url} 返回 404（页面不存在，可能已删除或改名）。"
+            "换搜索结果里的另一条，或者用 web_search 重新搜更具体的关键词。"
+        )
+    if code not in (401, 403, 429):
+        return (
+            f"抓取失败：{url} 返回 {code}（站点临时故障或网关错误）。"
+            "换搜索结果里的另一条试试，别在同一个地址上反复重试。"
+        )
+    topic = url.split("//")[-1].split("?")[0][:80]
+    return _BLOCKED_HINT.format(url=url, code=code, topic=topic)
+
+
 
 def extract_text(html: str, max_chars: int = 6000) -> str:
     """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）。"""
@@ -55,8 +83,13 @@ def fetch_page(
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise ValueError("url 必须以 http:// 或 https:// 开头")
-    response = client.get(url, follow_redirects=True)
-    response.raise_for_status()
+    try:
+        response = client.get(url, follow_redirects=True)
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        # 403/404 在真实查询里很常见（知乎、百度百科、UNESCO…）。抛异常只会让模型
+        # 看到一行英文错误名，它往往就换个 URL 再撞一次；这里直接给「下一步怎么办」。
+        return _status_hint(url, exc)
     content_type = response.headers.get("content-type", "")
     if "html" not in content_type and "text" not in content_type and content_type:
         raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text）")

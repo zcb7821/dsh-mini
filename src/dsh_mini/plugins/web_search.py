@@ -1,6 +1,6 @@
 """web_search 插件：免 key 的网页搜索，可选 Tavily / Serper。
 
-- 默认免 key：百度手机版 → 360 → Bing → DuckDuckGo HTML → DuckDuckGo Lite 逐级兜底；
+- 默认免 key：百度手机版 → （问新消息时）百度资讯 → 百度 m → 360 → Bing → DuckDuckGo 逐级兜底；
 - 配了 ``TAVILY_API_KEY`` / ``SERPER_API_KEY`` 时优先用付费 API（key 不配就整段跳过）；
 - 多后端逐级兜底，全挂了才报错；
 - 搜索逻辑抽成模块级 ``search``，测试时注入 MockTransport client，不联网。
@@ -14,6 +14,15 @@
 * 中文长句在 Bing 上会被切错词 —— 搜「终末地 火系干员」时 cn.bing 返回的是
   「终（汉语文字）_百度百科」，一条相关结果都没有；
 * DDG / Brave / Startpage / 公共 Searx 在国内基本连不上，只留作最后兜底。
+
+为什么还要一个资讯垂直（2026-12 实测）：
+
+* 榜单题大量是「最近发生的事 + 网络热梗」，综合搜索对这些词的召回明显偏旧：
+  搜「MiniMax 中期业绩 上市开支」全是去年的估值文；换成 ``tn=news`` 后第一条就是
+  「MiniMax 发布2026年中期业绩_新浪财经」；
+* 贴吧 ``tieba.baidu.com/f/search/res`` 在这台机器上直接握手超时，B 站搜索接口回 412
+  （要 wbi 签名），微博搜索要登录态 —— 能用的中文新内容入口只剩百度资讯；
+* 资讯入口多一次请求，所以只在查询带年份 / 新鲜度词（``_needs_news``）时才插进序列。
 """
 
 from __future__ import annotations
@@ -37,6 +46,7 @@ __all__ = [
     "WebSearchPlugin",
     "format_hits",
     "parse_baidu_mobile",
+    "parse_baidu_news",
     "parse_bing",
     "parse_ddg_html",
     "parse_ddg_lite",
@@ -273,6 +283,63 @@ def parse_baidu_mobile(html: str, limit: int = 5) -> list[SearchHit]:
     return hits
 
 
+#: 资讯块的尾部噪声（「百度快照」是超链接文字，跟着正文一起被 get_text 抓出来）。
+_NEWS_NOISE = ("百度快照", "查看更多", "查看全文", "展开全文", "收藏", "举报")
+
+#: 一看就是在问「最近发生的事」的词；资讯垂直（``tn=news``）对这类问题召回归一化得好得多。
+_FRESH_HINTS = (
+    "最新", "今年", "去年", "本月", "上月", "上周", "今天", "昨日", "刚刚", "近期",
+    "中期", "财报", "业绩", "营收", "上市", "市值", "股价", "融资", "宣布",
+    "发布", "召回", "处罚", "裁员", "当选", "票房", "热搜", "销量",
+)
+_YEAR = re.compile(r"(?:19|20)\d{2}")
+
+
+def parse_baidu_news(html: str, limit: int = 5) -> list[SearchHit]:
+    """解析百度资讯结果页（``tn=news``，块是 ``div.result`` / ``div.result-op``）。
+
+    和综合搜索不同，资讯块的 ``<a>`` 直接带真实地址（不用翻 ``data-log`` 的 ``mu``），
+    标题同样是 ``h3``。真实新闻页混着「百度快照」这类链接文字，摘要里一并剪掉。
+    """
+    soup = BeautifulSoup(html or "", "lxml")
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for block in soup.select("div.result, div.result-op"):
+        anchor = block.find("a", href=True)
+        if anchor is None:
+            continue
+        url = (anchor.get("href") or "").strip()
+        if not url.startswith("http") or _is_baidu_self_url(url) or url in seen:
+            continue
+        title_node = block.find("h3")
+        title = _clean(title_node.get_text(" ") if title_node else anchor.get_text(" "))
+        if not title:
+            continue
+        body = " ".join(block.get_text(" ").split())
+        if body.startswith(title):
+            body = body[len(title) :]
+        for noise in _NEWS_NOISE:
+            body = body.replace(noise, " ")
+        seen.add(url)
+        hits.append(SearchHit(title, url, _clean(body)))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _needs_news(query: str) -> bool:
+    """这题像不像在问「最近发生的事」？
+
+    资讯垂直对今年的新消息召回归一化得多：搜「MiniMax 中期业绩 上市开支」时综合结果
+    全是旧报道，资讯第一条就是「MiniMax 发布2026年中期业绩_新浪财经」。但资讯入口要多
+    发一次请求，普通查询没必要，所以只在带年份 / 新鲜度词时才插进后端序列。
+    """
+    text = query or ""
+    if any(hint in text for hint in _FRESH_HINTS):
+        return True
+    return any(int(match.group(0)) >= 2024 for match in _YEAR.finditer(text))
+
+
 def _fetch(client: httpx.Client, url: str, parser, query: str, limit: int, param: str = "q",
            headers: dict[str, str] | None = None) -> list[SearchHit]:
     """发一次搜索请求并解析；``param`` 不同站不一样（百度手机版是 ``word``）。"""
@@ -292,6 +359,21 @@ def _fetch_baidu_mobile(client: httpx.Client, query: str, limit: int) -> list[Se
         param="word",
         headers={"User-Agent": MOBILE_UA},
     )
+
+
+def _fetch_baidu_news(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """百度资讯垂直（``tn=news``）：今年发生的新闻只在这里召回到。
+
+    参数名是 ``wd``（不是手机版的 ``word``），外加 ``tn=news``；UA 仍要用手机版，
+    PC UA 会被踢到 seccaptcha。
+    """
+    response = client.get(
+        "https://www.baidu.com/s",
+        params={"wd": query, "tn": "news"},
+        headers={"User-Agent": MOBILE_UA},
+    )
+    response.raise_for_status()
+    return parse_baidu_news(response.text, limit)
 
 
 def _fetch_baidu_m(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
@@ -408,8 +490,13 @@ def search(
     # 免费后端会「有结果但答非所问」（拿「终」的百科词条回「终末地 火系干员」），
     # 所以先按相关度挑：够相关就立刻返回，不够就先记下最好的，继续问下一个后端。
     # 头条还常是「🎬 哪部电影火起来的」这类聚合卡片，先按相关度重排再交给模型。
+    # 问「今年 / 最新 / 业绩 / 上市」这类新发生的事时，把资讯垂直插在综合搜索后面：
+    # 综合搜索对这些词的召回全是旧报道，资讯第一条往往就是原始稿件。
+    backends = list(_BACKENDS)
+    if _needs_news(query):
+        backends.insert(1, ("baidu-news", _fetch_baidu_news))
     best: tuple[float, str, list[SearchHit]] | None = None
-    for name, fetch in _BACKENDS:
+    for name, fetch in backends:
         try:
             hits = fetch(client, query, limit)
             if not hits:

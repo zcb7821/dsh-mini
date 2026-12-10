@@ -9,7 +9,9 @@ from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
 from dsh_mini.plugins.web_fetch import extract_text, fetch_page
 from dsh_mini.plugins.web_search import (
+    _needs_news,
     parse_baidu_mobile,
+    parse_baidu_news,
     parse_bing,
     parse_ddg_html,
     parse_so360,
@@ -81,6 +83,26 @@ PAGE_HTML = """
 <script>var x = 1;</script><footer>页脚</footer></body></html>
 """
 
+# 百度资讯（tn=news）：块是 div.result / div.result-op，<a> 直接带真实地址，
+# 摘要尾部会混进「百度快照」这类链接文字；站内跳转（wd=…）不算结果
+BAIDU_NEWS_HTML = """
+<html><body>
+  <div class="result-op">
+    <h3 class="news-title_1YtI1"><a href="https://k.sina.cn/article_7879923946_m1d5ae18ea033042q2j.html">
+      MiniMax 发布2026年<x>中期业绩</x></a></h3>
+    <div class="c-span-last">2026年12月07日 12:22 评论 上市开支 为 1.2 亿美元 百度快照</div>
+  </div>
+  <div class="result-op">
+    <h3><a href="https://www.baidu.com/s?wd=MiniMax">大家还在搜</a></h3>
+    <div>站内跳转，不算结果</div>
+  </div>
+  <div class="result">
+    <h3><a href="https://finance.example.com/minimax">MiniMax 中报解读</a></h3>
+    <div>亏损收窄，上市开支计入当期损益 查看全文</div>
+  </div>
+</body></html>
+"""
+
 
 def make_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
@@ -132,6 +154,31 @@ def test_parse_baidu_mobile_reads_mu_and_drops_related_searches():
 
 def test_parse_baidu_mobile_respects_limit():
     assert len(parse_baidu_mobile(BAIDU_MOBILE_HTML, limit=1)) == 1
+
+
+def test_parse_baidu_news_takes_real_links_and_drops_self_links():
+    hits = parse_baidu_news(BAIDU_NEWS_HTML)
+
+    assert [hit.url for hit in hits] == [
+        "https://k.sina.cn/article_7879923946_m1d5ae18ea033042q2j.html",
+        "https://finance.example.com/minimax",
+    ]
+    assert hits[0].title == "MiniMax 发布2026年 中期业绩"  # <x> 高亮标签被剥掉
+    assert "1.2 亿美元" in hits[0].snippet  # 答案就在摘要里
+    assert "百度快照" not in hits[0].snippet  # 链接文字被剪掉
+    assert all("大家还在搜" not in hit.title for hit in hits)
+
+
+def test_parse_baidu_news_respects_limit():
+    assert len(parse_baidu_news(BAIDU_NEWS_HTML, limit=1)) == 1
+
+
+def test_needs_news_gates_on_topic_recency():
+    """资讯垂直只在「问新消息」时插入：带年份 / 新鲜度词才算。"""
+    assert _needs_news("MiniMax 2026年中期业绩 上市开支")
+    assert _needs_news("赵泠 回答数 最新")
+    assert not _needs_news("dsh")
+    assert not _needs_news("qwen3 1.7B gsm8k")
 
 
 # ---------------------------------------------------------------------- search
@@ -197,6 +244,37 @@ def test_search_sends_query_as_encoded_param():
     search(make_client(handler), "deepseek harness & 教程")
 
     assert "word=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
+
+
+def test_search_uses_news_vertical_when_query_asks_about_recent_events():
+    """问「2026 年中期业绩」时，综合搜索没结果要接着问资讯垂直。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.query.decode())
+        if request.url.params.get("tn") == "news":
+            return httpx.Response(200, text=BAIDU_NEWS_HTML)
+        return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+
+    result = search(make_client(handler), "MiniMax 2026年中期业绩 上市开支")
+
+    assert "搜索后端: baidu-news" in result
+    assert "https://k.sina.cn/article_7879923946_m1d5ae18ea033042q2j.html" in result
+    assert any("tn=news" in query for query in seen)
+    assert len(seen) == 2  # 综合搜索 + 资讯，成功即停
+
+
+def test_search_skips_news_vertical_for_plain_queries():
+    """普通关键词查询不多发一次资讯请求（省时间，预算很紧）。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.query.decode())
+        return httpx.Response(200, text=SO360_HTML)
+
+    search(make_client(handler), "dsh")
+
+    assert all("tn=news" not in query for query in seen)
 
 
 def test_search_raises_after_all_backends_fail():
@@ -385,6 +463,26 @@ def test_fetch_page_returns_body_with_final_url():
 
     assert "URL: https://example.com/page" in result
     assert "正文内容。" in result
+
+
+def test_fetch_page_turns_403_into_actionable_hint():
+    """知乎 / 百度百科 这类站的 403 要给「改搜摘要」的话，而不是抛异常让模型瞎撞。"""
+    client = make_client(lambda request: httpx.Response(403, text="blocked"))
+
+    result = fetch_page(client, "https://www.zhihu.com/people/MarryMea")
+
+    assert "403" in result
+    assert "web_search" in result  # 明确指向下一步动作
+    assert "zhihu.com" in result  # 告诉他别再撞这个站
+
+
+def test_fetch_page_turns_404_into_next_step():
+    client = make_client(lambda request: httpx.Response(404, text="not found"))
+
+    result = fetch_page(client, "https://example.com/gone")
+
+    assert "404" in result
+    assert "另一条" in result
 
 
 def test_fetch_page_rejects_non_http_scheme_and_binary_content():
