@@ -87,8 +87,8 @@ _VALUE_FLAGS = {
     "--max-steps": "max_steps",
     "--max_steps": "max_steps",
     "--timeout": "timeout",
+    "--budget": "budget",
 }
-
 # 后面紧跟题目的关键字（平台用的就是 prompt）
 _QUESTION_FLAGS = {"prompt", "--prompt", "--question", "--task", "-q", "--query"}
 
@@ -126,8 +126,9 @@ def parse_argv(argv: Sequence[str]) -> dict[str, Any]:
         "api_key": None,
         "model": None,
         "preset": "web",
-        "max_steps": 8,
+        "max_steps": 12,
         "timeout": None,
+        "budget": 150.0,
         "offline": False,
         "trace": False,
         "plain": False,
@@ -196,6 +197,17 @@ def _positive_int(value: Any, fallback: int) -> int:
     except (TypeError, ValueError):
         return fallback
     return number if number > 0 else fallback
+
+
+def _positive_float(value: Any, fallback: float) -> float:
+    """把 ``--budget``（秒）转成正数；``0`` / 空值表示不限，返回 ``None``。"""
+    if value in (None, "", 0, "0"):
+        return None
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return fallback
+    return number if number > 0 else None
 
 
 def strip_links(text: str) -> str:
@@ -432,7 +444,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model=llm,
             session=runtime.services["session"],
             tools=runtime.tools,
-            max_steps=_positive_int(options["max_steps"], 8),
+            max_steps=_positive_int(options["max_steps"], 12),
+            budget_seconds=_positive_float(options["budget"], 150.0),
         )
         if options["trace"]:
 

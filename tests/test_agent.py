@@ -85,15 +85,42 @@ def test_agent_returns_direct_answer_without_tools():
     assert len(model.requests) == 1
 
 
-def test_agent_stops_at_max_steps():
+def test_agent_stops_at_max_steps_and_forces_an_answer():
+    """步数用尽不能再返回「请补充信息」——要带着已有结果收尾作答。"""
     looping = LLMResponse(tool_calls=[ToolCall(id="c", name="now", arguments="{}")])
-    model = ScriptedModel([looping, looping, looping])
+    model = ScriptedModel([looping, looping, LLMResponse(content="最终答案：已知部分")])
     agent = build_agent(model, max_steps=2)
 
     answer = agent.run("一直调工具")
 
-    assert "最大工具调用步数" in answer
-    assert len(model.requests) == 2
+    assert answer == "最终答案：已知部分"
+    assert len(model.requests) == 3
+    # 收尾那次请求不带 tools，模型只能输出答案
+    assert model.requests[-1]["tools"] == []
+    assert "工具预算已经用完" in model.requests[-1]["messages"][-1]["content"]
+
+
+def test_agent_stops_when_time_budget_runs_out():
+    """时间预算到了也一样收尾（评测单题 180 秒硬超时，超时就是 0 分）。"""
+    looping = LLMResponse(tool_calls=[ToolCall(id="c", name="now", arguments="{}")])
+    model = ScriptedModel([LLMResponse(content="时间到了也能答")])
+    runtime = Runtime(PLUGIN_CATALOG)
+    runtime.load("session")
+    runtime.load("builtin_tools")
+    agent = Agent(
+        model=model,
+        session=runtime.services["session"],
+        tools=runtime.tools,
+        max_steps=5,
+        budget_seconds=0.0,
+    )
+
+    answer = agent.run("随便问")
+
+    assert answer == "时间到了也能答"
+    assert len(model.requests) == 1
+    assert model.requests[0]["tools"] == []
+
 
 
 def test_agent_reports_unknown_tool_to_model():

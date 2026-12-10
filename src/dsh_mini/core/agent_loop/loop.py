@@ -27,6 +27,14 @@ if TYPE_CHECKING:  # 仅类型标注；运行时导入会形成 agent ↔ agent_
 
 __all__ = ["run_loop"]
 
+#: 预算用尽时的收尾指令：要的是「把已知的答出来」，不是「再解释一遍缺什么」。
+FINAL_GUIDANCE = (
+    "（本轮的工具预算已经用完，不能再调用任何工具）请立刻基于上面已经拿到的工具结果，"
+    "直接给出最终答案：把题目问到的每一项都答出来，并附上你实际参考过的链接；"
+    "确实没查到的那一项写「未查证」，其余照常作答。"
+    "不要再说明你还要查什么，也不要只给计划。"
+)
+
 
 def run_loop(agent: "Agent", user_text: str) -> str:
     """驱动一轮完整的「提问 → 工具调用 → 回答」。"""
@@ -41,15 +49,12 @@ def run_loop(agent: "Agent", user_text: str) -> str:
     scope.emit(USER, content=text)
 
     while True:
+        if agent.budget_seconds is not None and scope.elapsed_ms >= agent.budget_seconds * 1000:
+            return _final_answer(agent, scope, reason=f"时间预算（{agent.budget_seconds:.0f} 秒）用尽")
         try:
             step = scope.begin_step()
         except ScopeExceeded:
-            message = (
-                f"已达到最大工具调用步数（{agent.max_steps}），为避免死循环已停止。"
-                "请补充信息或调整问题后重试。"
-            )
-            scope.emit(ERROR, content=message)
-            return message
+            return _final_answer(agent, scope, reason=f"已达到最大工具调用步数（{agent.max_steps}）")
 
         messages = session.build_request_messages(agent.tools.names())
         header = RequestHeader(
@@ -98,3 +103,33 @@ def run_loop(agent: "Agent", user_text: str) -> str:
             session.add_tool(call.id, content)
 
         session.trim()
+
+
+def _final_answer(agent: "Agent", scope: AgentScope, reason: str) -> str:
+    """预算用尽后强制收尾：再问一次模型，但**不给工具**，只要答案。
+
+    以前的做法是直接返回「已达到最大工具调用步数…请补充信息」，等于把已经查到
+    的证据全扔了 —— 评测里这题直接 0 分。现在改为：带着已有工具结果再请求一次，
+    模型只能输出最终答案。
+    """
+    session = agent.session
+    messages = session.build_request_messages(agent.tools.names())
+    messages.append({"role": "user", "content": FINAL_GUIDANCE})
+    scope.emit(REQUEST, phase="final", reason=reason, message_count=len(messages))
+    try:
+        response = agent.model.chat(messages)  # 注意：不传 tools，逼它收尾
+    except LLMError as exc:
+        message = f"{reason}，且收尾请求失败：{exc}"
+        scope.emit(ERROR, content=message)
+        return message
+
+    answer = (response.content or "").strip()
+    if not answer:
+        message = f"{reason}，模型没有给出内容。"
+        scope.emit(ERROR, content=message)
+        return message
+
+    session.add_assistant(answer)
+    session.trim()
+    scope.emit(FINAL, content=answer, steps=scope.step, elapsed_ms=scope.elapsed_ms, forced=True, reason=reason)
+    return answer

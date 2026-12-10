@@ -244,6 +244,29 @@ def test_format_result_has_exactly_three_fields():
 def test_positive_int_falls_back(raw):
     assert headless._positive_int(raw, 8) == 8
 
-
 def test_positive_int_keeps_valid_value():
     assert headless._positive_int("3", 8) == 3
+
+
+def test_positive_float_reads_budget_seconds():
+    assert headless._positive_float("140", 150.0) == 140.0
+    assert headless._positive_float("abc", 150.0) == 150.0
+
+
+@pytest.mark.parametrize("raw", ["0", 0, "", None])
+def test_positive_float_zero_or_empty_means_unlimited(raw):
+    assert headless._positive_float(raw, 150.0) is None
+
+
+def test_parse_benchmark_style_argv_defaults():
+    """平台只传 baseurl/key/prompt，其余用默认值：步数 12、时间预算 150 秒。"""
+    options = headless.parse_argv(["--baseurl", "https://x/v1", "--key", "k", "prompt", "问题"])
+
+    assert options["max_steps"] == 12
+    assert options["budget"] == 150.0
+
+
+def test_parse_accepts_budget_flag():
+    options = headless.parse_argv(["--budget", "120", "prompt", "问题"])
+
+    assert options["budget"] == "120"

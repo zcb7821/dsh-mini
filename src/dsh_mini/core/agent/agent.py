@@ -42,6 +42,7 @@ class Agent:
         max_steps: int = 6,
         max_tool_chars: int = MAX_TOOL_OUTPUT_CHARS,
         on_event: Callable[[AgentEvent], None] | None = None,
+        budget_seconds: float | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps 至少为 1")
@@ -51,6 +52,9 @@ class Agent:
         self.max_steps = max_steps
         self.max_tool_chars = max_tool_chars
         self.on_event = on_event
+        #: 本轮墙上时钟预算（秒）。评测平台单题有 180 秒硬超时，超时=0 分，
+        #: 所以宁可提前收尾答出来。``None`` 表示不限（交互式 TUI 用）。
+        self.budget_seconds = budget_seconds
         self.last_scope: AgentScope | None = None
 
     # ------------------------------------------------------------------ 主流程
