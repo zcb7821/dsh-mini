@@ -128,7 +128,7 @@ def parse_argv(argv: Sequence[str]) -> dict[str, Any]:
         "preset": "web",
         "max_steps": 12,
         "timeout": None,
-        "budget": 150.0,
+        "budget": 110.0,
         "offline": False,
         "trace": False,
         "plain": False,
@@ -420,7 +420,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     api_key=api_key,
                     base_url=base_url,
                     model=options["model"] or model_from_key(api_key),
-                    timeout=float(options["timeout"] or 90.0),
+                    timeout=float(options["timeout"] or 60.0),
                 )
             except (LLMError, ValueError) as exc:
                 err.print(f"[red]{exc}[/red]")

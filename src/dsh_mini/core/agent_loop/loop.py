@@ -88,6 +88,9 @@ def run_loop(agent: "Agent", user_text: str) -> str:
             return answer
 
         for call in response.tool_calls:
+            if agent.budget_seconds is not None and scope.elapsed_ms >= agent.budget_seconds * 1000:
+                # 预算到点了：剩下的工具不再执行，直接收尾（未完成的调用由准备流水线补洞）
+                return _final_answer(agent, scope, reason=f"时间预算（{agent.budget_seconds:.0f} 秒）用尽")
             scope.emit(TOOL_CALL, id=call.id, name=call.name, arguments=call.arguments, step=step)
             result = agent.tools.execute(call.name, call.arguments)
             content = agent.truncate_tool_output(result.content)

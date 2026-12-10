@@ -259,11 +259,11 @@ def test_positive_float_zero_or_empty_means_unlimited(raw):
 
 
 def test_parse_benchmark_style_argv_defaults():
-    """平台只传 baseurl/key/prompt，其余用默认值：步数 12、时间预算 150 秒。"""
+    """平台只传 baseurl/key/prompt，其余用默认值：步数 12、时间预算 110 秒。"""
     options = headless.parse_argv(["--baseurl", "https://x/v1", "--key", "k", "prompt", "问题"])
 
     assert options["max_steps"] == 12
-    assert options["budget"] == 150.0
+    assert options["budget"] == 110.0
 
 
 def test_parse_accepts_budget_flag():
