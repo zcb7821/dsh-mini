@@ -55,7 +55,7 @@ dsh-mini/
 │   └── plugins/                # ← 加能力只动这里
 │       ├── __init__.py         # PLUGIN_CATALOG
 │       ├── session.py          # 把 Session 注册成 session 服务
-│       ├── web_search.py       # 免 key 搜索（360 优先，Bing / DDG 兜底，可选 Tavily / Serper）
+│       ├── web_search.py       # 免 key 搜索（百度手机版优先，360 / Bing / DDG 兜底，可选 Tavily / Serper）
 │       ├── web_fetch.py        # httpx + bs4 抓正文，按字符截断（可选带页面图片）
 │       ├── web_images.py       # 图片 / GIF 三后端检索 + 重排 + 可选下载
 │       └── query_plan.py       # 口语问题 → 检索式（去壳子 / 意图识别 / 梗词补充词）
@@ -120,8 +120,19 @@ python scripts/demo_lab4.py
 # 7) 无人值守：一个问题进，一段答案出（stdout 只有答案，给评测平台 / 脚本用）
 dsh-mini ask "奶娃闪身步是什么梗" -p web
 echo 奶娃闪身步是什么梗 | python -m dsh_mini ask - -p web --trace   # --trace 的过程信息走 stderr
-run-agent.cmd "奶娃闪身步是什么梗"        # 同一件事的 exe 友好包装（harness-bench 用这个）
+run-agent.exe "奶娃闪身步是什么梗"          # 评测平台调用的是这个（.cmd 版本只是转发）
+
+# 8) 按评测平台的命令行喂参数（baseurl + 一次性 key + prompt）
+run-agent.exe --baseurl https://bench.example.com/model/v1 --key <token> prompt "牛来是什么梗"
 ```
+
+> **被评测平台拉起时**：平台不喂标准输入，而是把模型通道和题目塞进 argv ——
+> `run-agent.exe --baseurl <url> --key <token> prompt "题目"`。`--baseurl` / `--key`
+> 会直接用于本轮请求（token 消耗才算在榜单上），模型名从 token 里自动解出来；
+> 认不出的开关一律忽略，不会因为多传一个参数就 `No such option` 退出。
+> 参数由 `run-agent.exe` 原样转发（`run-agent.cmd` 只做转发，因为 cmd.exe 会把 `%*`
+> 再解析一遍，题目里带引号 / `&` / `%` 就会被改写）。改完 `scripts/agent_launcher.cs`
+> 记得重新编译：`scripts\build_agent_launcher.cmd`。
 
 > **Windows 下 `call` 怎么传 JSON**：PowerShell 会吞掉命令行里的双引号，所以支持三种写法 ——
 > 直接写在参数里（cmd / Git Bash 可用）、`-` 从标准输入读（管道）、`@文件` 从 UTF-8 JSON 文件读。
@@ -188,19 +199,31 @@ python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-
 新增能力只动了三处，全在插件层：
 
 - `plugins/web_search.py`：后端按顺序尝试
-  `tavily / serper（配了 key 才用）→ www.so.com → cn.bing.com → html.duckduckgo.com → lite.duckduckgo.com`，
+  `tavily / serper（配了 key 才用）→ www.baidu.com（手机 UA）→ m.baidu.com → www.so.com →
+  cn.bing.com → html.duckduckgo.com → lite.duckduckgo.com`，
   任一后端拿到结果就返回，全失败才抛 `RuntimeError`，且错误信息带上每个后端的原因。
-  免 key 可用；解析逻辑是纯函数（`parse_so360` / `parse_bing` / `parse_ddg_html` / `parse_ddg_lite`）。
-  **360 排在最前**是因为中文长句在 Bing 上会被切错词：搜「终末地 火系干员」时 cn.bing 回的是
-  「终（汉语文字）_百度百科」，而 `www.so.com` 能直接拿到「终末地 V1.1 火系全角色养成攻略」；
-  DDG 在国内基本连不上，只留作最后兜底。360 的广告位也带 `res-list`，靠 `data-result-type` 过滤。
+  免 key 可用；解析逻辑是纯函数（`parse_baidu_mobile` / `parse_so360` / `parse_bing` /
+  `parse_ddg_html` / `parse_ddg_lite`）。
+  **百度手机版排在最前**，因为它是这台机器上唯一稳定出真结果的中文通道：`www.baidu.com`、
+  `www.so.com`、`www.sogou.com` 的 PC 版会把服务器 IP 直接踢到验证码页
+  （seccaptcha / qcaptcha / `captcha/?antip=wap_sh2`），而配手机 UA 请求
+  `https://www.baidu.com/s?word=…` 能拿到完整结果页（搜「喝大水 练薄肌 睡大觉」第一条就是原文）。
+  百度结果页把真实地址放在 `data-log` 的 JSON（`"mu":"https://…"`）里、标题的 `<a>` 反而没有
+  `href`，所以 `parse_baidu_mobile()` 从 `mu` 取值，并按域名丢掉「大家还在搜」这类站内跳转。
+  Bing 只当兜底：中文长句会被切错词，搜「终末地 火系干员」时 cn.bing 回的是「终（汉语文字）_百度百科」；
+  DDG / Brave / Startpage / 公共 Searx 在国内基本连不上。360 的广告位也带 `res-list`，
+  靠 `data-result-type` 过滤。
 - 工具侧还会兜一层**整句清洗**（`core/text/query_text.py` 的 `polish_query`）：
   真实模型偶尔会把「牛来是啥原因急得喊妈妈？」整句丢进来，中文搜索引擎对这种长句切词很差，
   先去掉「是啥原因 / 对吗 / 帮我」这类壳子再发请求；已经是关键词（`qwen3 1.7B gsm8k`）就原样保留。
 - **相关度验收，不只是「拿到结果就用」**：`_relevance()` 算头部结果与查询词的词元重合率，
-  低于 34% 就认为这个后端在答非所问（Bing 拿「终」的百科词条回「终末地 火系干员」就是 0%），
+  低于 30% 就认为这个后端在答非所问（Bing 拿「终」的百科词条回「终末地 火系干员」就是 0%），
   继续问下一个后端；所有后端都不够相关时仍返回重合率最高的那批，但开头补一行
   `注意: 这些结果和查询词的重合度只有 0%…`，模型看到后会换更具体的关键词再搜一次。
+  打分用的是**剥掉口语壳子后的关键词**（`clean_query`）：判「牛来 是什么梗」时若把「是什么」
+  也算进分母，命中「牛来」的页面只能拿 20%，真结果会被误伤；检索扩展词（`出处` /
+  `原视频`）也只用于提高召回，不参与打分。命中还会按相关度重排 —— 百度头条常是
+  「🎬 哪部电影火起来的」这类聚合卡片，重排后真结果自然浮到前面。
 - **360 的跳转链接会被还原**：它的结果链接是 `www.so.com/link?m=...` 的 JS 跳转页（约 300 字节），
   `resolve_so360_url()` 顺手把里面的真实地址抠出来（`sina.cn/...`、`bilibili.com/video/...`），
   否则模型只能把一条 500 多字符的跳转链贴给用户。还原失败就退回原链接，不影响主流程。

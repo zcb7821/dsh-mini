@@ -150,61 +150,21 @@ def ask_command(
     max_steps: int = typer.Option(8, "--max-steps", help="单轮最大工具调用步数"),
     trace: bool = typer.Option(False, "--trace", help="把工具调用过程打到 stderr，stdout 只留答案"),
 ) -> None:
-    """无人值守模式：一个问题进，一段答案出（stdout 只有最终答案）。"""
-    _load_env()
-    err = Console(stderr=True, width=110)
+    """无人值守模式：一个问题进，一段答案出（stdout 只有最终答案）。
 
-    try:
-        active_preset = get_preset(preset)
-    except ValueError as exc:
-        err.print(f"[red]{exc}[/red]")
-        raise typer.Exit(code=1) from exc
+    真正的实现在 :mod:`dsh_mini.headless` —— 那边不经过 Click，所以评测平台传
+    ``--baseurl … --key … prompt "题目"`` 这种参数也能吃下；这里只是给人用的窄入口。
+    """
+    from .headless import main as headless_main
 
-    llm = None
-    runtime = Runtime(PLUGIN_CATALOG, console=err)
-    try:
-        runtime.load_preset(active_preset)
-    except PluginError as exc:
-        err.print(f"[red]预设加载失败：{exc}[/red]")
-        raise typer.Exit(code=1) from exc
-
-    try:
-        try:
-            llm = build_model(model, offline)
-        except LLMError as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1) from exc
-
-        text = _read_stdin_text().strip() if question in ("-", "") else question.strip()
-        if not text:
-            err.print("[red]问题是空的：写到参数里，或用 - 从标准输入读。[/red]")
-            raise typer.Exit(code=2)
-
-        agent = Agent(
-            model=llm,
-            session=runtime.services["session"],
-            tools=runtime.tools,
-            max_steps=max_steps,
-        )
-        if trace:
-
-            def on_event(event) -> None:
-                if event.kind == "tool_call":
-                    err.print(f"[cyan]→ {event.data['name']}[/cyan] {event.data['arguments']}")
-                elif event.kind == "tool_result":
-                    detail = str(event.data["content"]).replace("\n", " ")[:200]
-                    err.print(f"[green]← {event.data['name']}[/green] {event.data['elapsed_ms']}ms {detail}")
-
-            agent.on_event = on_event
-
-        answer = agent.run(text)
-        sys.stdout.write((answer or "").strip() + "\n")
-        sys.stdout.flush()
-    finally:
-        runtime.dispose()
-        close = getattr(llm, "close", None)
-        if callable(close):
-            close()
+    argv = [question, "--preset", preset, "--max-steps", str(max_steps)]
+    if model:
+        argv += ["--model", model]
+    if offline:
+        argv.append("--offline")
+    if trace:
+        argv.append("--trace")
+    raise typer.Exit(code=headless_main(argv))
 
 
 @app.command("presets")

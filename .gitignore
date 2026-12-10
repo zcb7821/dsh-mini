@@ -24,3 +24,7 @@ Thumbs.db
 # 运行产物
 *.log
 out/
+downloads/
+# 评测入口的 exe 由 run-agent.cmd 用 csc.exe 现编，不入库（见 scripts/agent_launcher.cs）
+run-agent.exe
+

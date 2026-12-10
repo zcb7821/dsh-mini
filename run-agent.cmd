@@ -2,49 +2,23 @@
 rem ===================================================================
 rem  dsh-mini headless agent  (for harness-bench / any judge)
 rem  one task in  ->  one answer out
-rem    stdin  : task text   (used when no argument is given)
-rem    argv   : task text   (used when an argument is given)
+rem    argv   : e.g. --baseurl https://... --key <token> prompt "题目"
+rem    stdin  : used when no question argument is given
 rem    stdout : final answer ONLY  (this is what the judge scores)
-rem    stderr : tool trace, appended to agent-debug.log
+rem    stderr : tool trace / errors
+rem
+rem  真正干活的是 run-agent.exe：cmd.exe 会把参数再解析一遍，题目里带引号或
+rem  & % ^ 时会被改写，所以这里只做转发（exe 不存在就先编译）。
 rem ===================================================================
 setlocal EnableExtensions
-rem  NOTE: do NOT run "chcp 65001" here. When stdin is redirected (which is how
-rem  a judge feeds the task in), chcp re-opens the console input handle and the
-rem  redirected file/pipe is lost -- the agent then reads 0 bytes and exits 2.
-rem  Python's own encoding is forced below, so the code page does not matter.
 cd /d "%~dp0"
 
-set "LOG=%~dp0agent-debug.log"
-set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
-rem  make sure THIS folder is what runs, even if another copy is installed
-if exist "%~dp0src\dsh_mini\__init__.py" set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
-
->>"%LOG%" echo [%DATE% %TIME%] start argv=[%*] cwd=[%CD%]
-
-set "PY_EXE="
-python -c "import sys" >nul 2>nul
-if not errorlevel 1 set "PY_EXE=python"
-if defined PY_EXE goto :have_python
-py -3 -c "import sys" >nul 2>nul
-if not errorlevel 1 set "PY_EXE=py -3"
-if defined PY_EXE goto :have_python
-if exist "D:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe" set "PY_EXE=D:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"
-if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY_EXE=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY_EXE=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
-if defined PY_EXE goto :have_python
->>"%LOG%" echo [ERROR] no python found in PATH
-echo no python found >&2
-exit /b 3
-
-:have_python
->>"%LOG%" echo python=[%PY_EXE%] PYTHONPATH=[%PYTHONPATH%]
-
-if not "%~1"=="" (
-  %PY_EXE% -m dsh_mini ask %* -p web --trace 2>>"%LOG%"
-) else (
-  %PY_EXE% -m dsh_mini ask - -p web --trace 2>>"%LOG%"
+if not exist "%~dp0run-agent.exe" call "%~dp0scripts\build_agent_launcher.cmd" >nul 2>nul
+if not exist "%~dp0run-agent.exe" (
+  echo [run-agent] 缺少 run-agent.exe，且自动编译失败：请手动运行 scripts\build_agent_launcher.cmd >&2
+  exit /b 3
 )
-set "RC=%ERRORLEVEL%"
->>"%LOG%" echo exit=%RC%
-exit /b %RC%
+
+"%~dp0run-agent.exe" %*
+exit /b %ERRORLEVEL%
+

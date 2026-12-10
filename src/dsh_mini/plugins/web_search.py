@@ -1,21 +1,24 @@
 """web_search 插件：免 key 的网页搜索，可选 Tavily / Serper。
 
-- 默认免 key：360 搜索 → Bing → DuckDuckGo HTML → DuckDuckGo Lite 逐级兜底；
+- 默认免 key：百度手机版 → 360 → Bing → DuckDuckGo HTML → DuckDuckGo Lite 逐级兜底；
 - 配了 ``TAVILY_API_KEY`` / ``SERPER_API_KEY`` 时优先用付费 API（key 不配就整段跳过）；
 - 多后端逐级兜底，全挂了才报错；
 - 搜索逻辑抽成模块级 ``search``，测试时注入 MockTransport client，不联网。
 
-为什么把 360 排第一（实测，2026-12）：
+为什么把百度手机版排第一（实测，2026-12）：
 
+* ``www.baidu.com`` / ``www.so.com`` / ``www.sogou.com`` 会把服务器 IP 直接踢到验证码页
+  （seccaptcha、qcaptcha、captcha/?antip=wap_sh2），一条结果都拿不到；
+* ``m.baidu.com/s?word=…`` 用手机 UA 能正常返回结果页 —— 搜「喝大水 练薄肌 睡大觉」
+  第一位就是「喝大水、睡大觉、练薄肌」刷屏的原文，摘要里就带着解释；
 * 中文长句在 Bing 上会被切错词 —— 搜「终末地 火系干员」时 cn.bing 返回的是
   「终（汉语文字）_百度百科」，一条相关结果都没有；
-* 换成 ``www.so.com`` 后同一条查询能拿到「终末地V1.1版本火系全角色养成攻略汇总」，
-  「11月中国制造业PMI升至49.4%」这种需要核对数字的问题也能直接命中官方口径；
-* DDG 在国内基本连不上，只留作最后兜底。
+* DDG / Brave / Startpage / 公共 Searx 在国内基本连不上，只留作最后兜底。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -26,12 +29,14 @@ import httpx
 from bs4 import BeautifulSoup
 
 from ..core.plugin import Context, Plugin
-from ..core.text import expand_query, polish_query, score_overlap
+from ..core.text import clean_query, expand_query, polish_query, score_overlap
 
 __all__ = [
+    "MOBILE_UA",
     "SearchHit",
     "WebSearchPlugin",
     "format_hits",
+    "parse_baidu_mobile",
     "parse_bing",
     "parse_ddg_html",
     "parse_ddg_lite",
@@ -41,9 +46,10 @@ __all__ = [
 ]
 
 #: 头部结果与查询词的重合率低于这个值就认为「答非所问」，换下一个后端再试。
-#: 实测 cn.bing 对「终末地 火系干员」会回「终（汉语文字）_百度百科」，重合率 0%，
-#: 这种结果直接给模型看，它只会照着念出无关内容。
-_MIN_RELEVANCE = 0.34
+#: 打分用的是剥掉口语壳子的关键词（``focus``）：cn.bing 对「终末地 火系干员」会回
+#: 「终（汉语文字）_百度百科」，重合率 0%；而「喝大水 练薄肌 睡大觉」这类三词查询，
+#: 只命中其中一个词组的真实页面也有 33%，0.3 正好能把词典页挡在外面、把真结果留下。
+_MIN_RELEVANCE = 0.3
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -74,6 +80,15 @@ def _relevance(query: str, hits: list[SearchHit]) -> float:
     if not hits:
         return 0.0
     return max(score_overlap(query, f"{hit.title} {hit.snippet}") for hit in hits)
+
+
+def _rank(query: str, hits: list[SearchHit]) -> list[SearchHit]:
+    """按与查询的相关度重排（稳定排序，同分保持搜索原有顺序）。
+
+    百度头条常是「🎬 哪部电影火起来的」「大家还在搜」这类聚合/联想卡片，
+    直接喂给模型会让它把卡片标题当答案，重排后真结果自然浮到前面。
+    """
+    return sorted(hits, key=lambda hit: score_overlap(query, f"{hit.title} {hit.snippet}"), reverse=True)
 
 
 #: 360 的结果链接是 ``www.so.com/link?m=...`` 跳转页（约 300 字节），真实地址写在 JS 里。
@@ -200,6 +215,114 @@ def parse_so360(html: str, limit: int = 5) -> list[SearchHit]:
     return hits
 
 
+#: 手机版 UA：``www.baidu.com`` 会把人踢到 seccaptcha，``m.baidu.com`` 不会。
+#: 实测这台机器上 PC 版百度 / 搜狗 / 360 全是验证码页，只有手机版能拿到真结果。
+MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+#: 百度手机版把真实地址放在 ``data-log`` 的 JSON 里（``"mu":"https://…"``）。
+#: 标题用的 ``<a>`` 反而没有 href，所以只能从这里取。
+_BAIDU_MU = re.compile(r'"mu"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+#: 站内跳转（「大家还在搜」、搜索框）不算搜索结果，只按域名判断，
+#: 不能拿 ``baidu.com/s?`` 这种子串去筛 —— 那会把 ``baijiahao.baidu.com/s?id=…`` 一起误杀。
+_BAIDU_SELF_HOSTS = ("baidu.com", "m.baidu.com", "www.baidu.com", "recommend_list.baidu.com")
+
+
+def _is_baidu_self_url(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return host in _BAIDU_SELF_HOSTS or host.endswith(".recommend_list.baidu.com")
+
+
+def _baidu_target(block) -> str:
+    """从 ``data-log`` 里读出真实地址；JSON 转义（``\\/``、``\\uXXXX``）一并还原。"""
+    match = _BAIDU_MU.search(block.get("data-log") or "")
+    if match is None:
+        return ""
+    raw = match.group(1)
+    try:
+        return json.loads(f'"{raw}"')
+    except ValueError:
+        return raw.replace("\\/", "/")
+
+
+def parse_baidu_mobile(html: str, limit: int = 5) -> list[SearchHit]:
+    """解析 m.baidu.com 的结果页（``div.c-result``）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for block in soup.select("div.c-result"):
+        url = _baidu_target(block)
+        if not url.startswith("http") or _is_baidu_self_url(url):
+            continue
+        if url in seen:
+            continue
+        title_node = block.find("h3")
+        title = _clean(title_node.get_text(" ") if title_node else "")
+        if not title:
+            continue
+        body = " ".join(block.get_text(" ").split())
+        if body.startswith(title):
+            body = body[len(title) :]
+        seen.add(url)
+        hits.append(SearchHit(title, url, _clean(body)))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _fetch(client: httpx.Client, url: str, parser, query: str, limit: int, param: str = "q",
+           headers: dict[str, str] | None = None) -> list[SearchHit]:
+    """发一次搜索请求并解析；``param`` 不同站不一样（百度手机版是 ``word``）。"""
+    response = client.get(url, params={param: query}, headers=headers)
+    response.raise_for_status()
+    return parser(response.text, limit)
+
+
+def _fetch_baidu_mobile(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """百度手机版页面。``www`` 比 ``m.`` 稳（``m.baidu.com`` 会跳 wappass 验证码），两个都试。"""
+    return _fetch(
+        client,
+        "https://www.baidu.com/s",
+        parse_baidu_mobile,
+        query,
+        limit,
+        param="word",
+        headers={"User-Agent": MOBILE_UA},
+    )
+
+
+def _fetch_baidu_m(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    return _fetch(
+        client,
+        "https://m.baidu.com/s",
+        parse_baidu_mobile,
+        query,
+        limit,
+        param="word",
+        headers={"User-Agent": MOBILE_UA},
+    )
+
+
+def _fetch_so360(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    return _fetch(client, "https://www.so.com/s", parse_so360, query, limit)
+
+
+def _fetch_bing(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    return _fetch(client, "https://cn.bing.com/search", parse_bing, query, limit)
+
+
+def _fetch_ddg_html(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    return _fetch(client, "https://html.duckduckgo.com/html/", parse_ddg_html, query, limit)
+
+
+def _fetch_ddg_lite(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    return _fetch(client, "https://lite.duckduckgo.com/lite/", parse_ddg_lite, query, limit)
+
+
+
 def _tavily(client: httpx.Client, query: str, limit: int, api_key: str) -> list[SearchHit]:
     response = client.post(
         "https://api.tavily.com/search",
@@ -229,14 +352,17 @@ def _serper(client: httpx.Client, query: str, limit: int, api_key: str) -> list[
     ]
 
 
-# 后端表：名字 -> (URL, 解析器)
-# 顺序按「中文召回质量 + 国内可达性」排：360 对中文长句最稳，Bing 兜底，DDG 最后。
-# 关键词统一走 params 交给 httpx 编码：中文、空格、& 都不会把查询拆坏。
-_BACKENDS: tuple[tuple[str, str, Callable[[str, int], list[SearchHit]]], ...] = (
-    ("so360", "https://www.so.com/s", parse_so360),
-    ("bing", "https://cn.bing.com/search", parse_bing),
-    ("duckduckgo-html", "https://html.duckduckgo.com/html/", parse_ddg_html),
-    ("duckduckgo-lite", "https://lite.duckduckgo.com/lite/", parse_ddg_lite),
+# 后端表：名字 -> fetch(client, query, limit)。
+# 顺序按「中文召回质量 + 这台机器上的可达性」排：百度手机版是唯一稳定出真结果的中文通道
+# （PC 版百度 / 搜狗 / 360 会把服务器 IP 踢到验证码页，DuckDuckGo 直接连不上），
+# 360 其次，Bing 只能当兜底（它对中文长尾词的召回是「牛（汉语文字）_百度百科」这种词典页）。
+_BACKENDS: tuple[tuple[str, Callable[[httpx.Client, str, int], list[SearchHit]]], ...] = (
+    ("baidu-mobile", _fetch_baidu_mobile),
+    ("baidu-m", _fetch_baidu_m),
+    ("so360", _fetch_so360),
+    ("bing", _fetch_bing),
+    ("duckduckgo-html", _fetch_ddg_html),
+    ("duckduckgo-lite", _fetch_ddg_lite),
 )
 
 
@@ -253,11 +379,18 @@ def search(
         raise ValueError("query 不能为空")
     # 真实模型偶尔会把整句丢进来（「牛来是啥原因急得喊妈妈？」），
     # 中文搜索引擎对这种长句切词很差，先在工具侧兜一层清洗。
-    cleaned = polish_query(query)
-    if cleaned and len(cleaned) >= 2:
-        query = cleaned
-    # 再补梗表里的上下文词：模型不一定知道「咕咕嘎嘎」要配「什么梗 出处」才搜得准
-    query = expand_query(query)
+    core = polish_query(query)
+    if not (core and len(core) >= 2):
+        core = query
+    # 再补梗表里的上下文词：模型不一定知道「咕咕嘎嘎」要配「什么梗 出处」才搜得准。
+    # 扩展词只用来提高召回，判相关度时不算它们 —— 否则「原视频 出处」这种没出现在
+    # 结果里的词会把本该命中 9/13 的页面压到 15%，白丢掉真结果。
+    query = expand_query(core)
+    # 打分的词要再剥一层口语：「牛来 是什么梗」里的「是什么」不会出现在标题里，
+    # 留着它会让命中「牛来」的结果只拿到 20%。
+    focus = clean_query(core) or core
+    if len(focus) < 2:
+        focus = core
     limit = max(1, min(int(limit or 5), 10))
 
     errors: list[str] = []
@@ -274,16 +407,16 @@ def search(
 
     # 免费后端会「有结果但答非所问」（拿「终」的百科词条回「终末地 火系干员」），
     # 所以先按相关度挑：够相关就立刻返回，不够就先记下最好的，继续问下一个后端。
+    # 头条还常是「🎬 哪部电影火起来的」这类聚合卡片，先按相关度重排再交给模型。
     best: tuple[float, str, list[SearchHit]] | None = None
-    for name, url, parser in _BACKENDS:
+    for name, fetch in _BACKENDS:
         try:
-            response = client.get(url, params={"q": query})
-            response.raise_for_status()
-            hits = parser(response.text, limit)
+            hits = fetch(client, query, limit)
             if not hits:
                 errors.append(f"{name}: 解析到 0 条结果")
                 continue
-            score = _relevance(query, hits)
+            hits = _rank(focus, hits)
+            score = _relevance(focus, hits)
             if score >= _MIN_RELEVANCE:
                 return format_hits(name, _resolve_links(client, hits))
             if best is None or score > best[0]:

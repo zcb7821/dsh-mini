@@ -9,6 +9,7 @@ from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
 from dsh_mini.plugins.web_fetch import extract_text, fetch_page
 from dsh_mini.plugins.web_search import (
+    parse_baidu_mobile,
     parse_bing,
     parse_ddg_html,
     parse_so360,
@@ -56,6 +57,24 @@ SO360_HTML = """
 </ul></body></html>
 """
 
+# 百度手机版：标题的 <a> 没有 href，真实地址在 data-log 的 JSON 里（mu）；
+# 「大家还在搜」是站内跳转，不算搜索结果
+BAIDU_MOBILE_HTML = """
+<html><body>
+  <div class="c-result result" data-log='{"fm":"aladdin","mu":"https://baijiahao.baidu.com/s?id=1"}'>
+    <h3 class="cosc-title">喝大水、睡大觉、练薄肌刷屏</h3>
+    <div>1. 喝大水：中医说的不是水，是津液 2. 睡大觉：天下第一大补</div>
+  </div>
+  <div class="c-result result" data-log='{"mu":"http://34689.recommend_list.baidu.com"}'>
+    <div class="c-title">大家还在搜</div>
+  </div>
+  <div class="c-result result" data-log='{"mu":"https://example.com/baidu-b"}'>
+    <h3>最新养生3件套</h3>
+    <div>喝大水 练薄肌 睡大觉 摘要</div>
+  </div>
+</body></html>
+"""
+
 PAGE_HTML = """
 <html><head><title>测试页面</title><style>body{color:red}</style></head>
 <body><nav>导航栏</nav><h1>标题</h1><p>正文内容。</p>
@@ -98,21 +117,56 @@ def test_parse_so360_respects_limit():
     assert len(parse_so360(SO360_HTML, limit=1)) == 1
 
 
+def test_parse_baidu_mobile_reads_mu_and_drops_related_searches():
+    hits = parse_baidu_mobile(BAIDU_MOBILE_HTML)
+
+    assert [hit.url for hit in hits] == [
+        "https://baijiahao.baidu.com/s?id=1",
+        "https://example.com/baidu-b",
+    ]
+    assert hits[0].title == "喝大水、睡大觉、练薄肌刷屏"
+    assert "津液" in hits[0].snippet
+    assert hits[0].snippet.startswith("1. 喝大水")  # 摘要不重复标题
+    assert all("大家还在搜" not in hit.snippet for hit in hits)
+
+
+def test_parse_baidu_mobile_respects_limit():
+    assert len(parse_baidu_mobile(BAIDU_MOBILE_HTML, limit=1)) == 1
+
+
 # ---------------------------------------------------------------------- search
-def test_search_prefers_so360_and_stops_on_success():
+def test_search_prefers_baidu_mobile_and_stops_on_success():
     hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         hosts.append(request.url.host)
-        if request.url.host == "www.so.com":
-            return httpx.Response(200, text=SO360_HTML)
+        if request.url.host == "www.baidu.com":
+            return httpx.Response(200, text=BAIDU_MOBILE_HTML)
         return httpx.Response(200, text=BING_HTML)
 
-    result = search(make_client(handler), "牛来 喊妈妈 梗")
+    result = search(make_client(handler), "喝大水 睡大觉 练薄肌 刷屏")
 
-    assert "搜索后端: so360" in result
-    assert "https://example.com/360-a" in result
-    assert hosts == ["www.so.com"]  # 360 成功就不再打 Bing / DDG
+    assert "搜索后端: baidu-mobile" in result
+    assert "https://baijiahao.baidu.com/s?id=1" in result
+    assert hosts == ["www.baidu.com"]  # 百度成功就不再打 360 / Bing / DDG
+
+
+def test_search_falls_through_baidu_captcha_page():
+    """百度会随机跳 wappass 验证码页（只有 0 条结果），要静默换下一个入口。"""
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "www.baidu.com":
+            return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+        if request.url.host == "m.baidu.com":
+            return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+        return httpx.Response(200, text=BING_HTML)
+
+    result = search(make_client(handler), "喝大水 睡大觉 练薄肌 刷屏")
+
+    assert "搜索后端: baidu-m" in result
+    assert hosts == ["www.baidu.com", "m.baidu.com"]
 
 
 def test_search_falls_back_to_bing_when_so360_has_no_hits():
@@ -128,17 +182,21 @@ def test_search_falls_back_to_bing_when_so360_has_no_hits():
 
 
 def test_search_sends_query_as_encoded_param():
-    """中文 / 空格 / & 必须交给 httpx 编码，否则查询会被 URL 拆坏。"""
+    """中文 / 空格 / & 必须交给 httpx 编码，否则查询会被 URL 拆坏。
+
+    百度手机版的参数名是 ``word``（不是 ``q``），这里一并锁住。
+    """
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.url.query.decode())
-        assert request.url.params["q"] == "deepseek harness & 教程"
-        return httpx.Response(200, text=BING_HTML)
+        assert request.url.host == "www.baidu.com"
+        assert request.url.params["word"] == "deepseek harness & 教程"
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML)
 
     search(make_client(handler), "deepseek harness & 教程")
 
-    assert "q=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
+    assert "word=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
 
 
 def test_search_raises_after_all_backends_fail():
@@ -234,13 +292,27 @@ def test_search_skips_backend_whose_results_are_off_topic():
         hosts.append(request.url.host)
         if request.url.host == "www.so.com":
             return httpx.Response(200, text=OFF_TOPIC_HTML)
-        return httpx.Response(200, text=bing_meme)
+        if "bing.com" in request.url.host:
+            return httpx.Response(200, text=bing_meme)
+        return httpx.Response(200, text="<html><body>百度没给结果</body></html>")
 
     result = search(make_client(handler), "牛来 喊妈妈 梗")
 
-    assert hosts == ["www.so.com", "cn.bing.com"]
+    assert "www.so.com" in hosts  # 360 有结果但不相关 → 没被直接采用
     assert "搜索后端: bing" in result
     assert "牛来喊妈妈是什么梗" in result
+
+
+def test_search_judges_relevance_without_question_words():
+    """「牛来是什么梗」判相关度时不该把「是什么」算进去，否则命中只剩 20%。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+
+    result = search(make_client(handler), "喝大水是什么梗")
+
+    assert "注意" not in result  # 命中够相关，不该带「可能不是你要找的」提示
+    assert "搜索后端: baidu-mobile" in result
 
 
 def test_search_flags_results_that_do_not_match_query():
