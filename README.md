@@ -267,6 +267,23 @@ harness-bench.exe run --data-id websearch-bench@v1 --rerun -- D:\dsh-mini-main\r
 注意续跑用的是**当初记下的可执行文件**，所以第一轮就该用 `run-agent.exe`，
 否则续跑还是会走 `.cmd` 的截断老路。
 
+**升级平台后先换 Runner**。平台换版本时旧 Runner 会被直接拒绝：
+
+```text
+平台拒绝请求 (409): Runner 版本不匹配，请到网页「文档 → 下载 Runner」更新后继续跑分。
+```
+
+更隐蔽的是另一种表现：答案照样交上去了，最后却收在 `已提交 7/7 · 平台评判失败 · 已评判 5/7`
+—— 连着三轮都没分数，看着像平台挂了，其实是本地 `harness-bench.exe` 过期，
+提交的数据新判官解析不了。判定法子：`harness-bench.exe --help` 第一行有 `--version` 就是新版，
+`harness-bench.exe --version` 会打印构建号（如 `d3ab62c3815977f1`）。新版地址固定：
+
+```bat
+curl -o harness-bench.exe https://<平台>/downloads/harness-bench-windows-amd64.exe
+```
+
+换完 `--rerun` 重开一轮即可，历史记录与登录态都在 `%USERPROFILE%\.harness-bench`，不用重新登录。
+
 写完在本地空目录自测（`trace.jsonl` 会落在当前目录）：
 
 ```bat
