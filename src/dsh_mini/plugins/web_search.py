@@ -1,19 +1,30 @@
 """web_search 插件：免 key 的网页搜索，可选 Tavily / Serper。
 
-- 默认免 key：百度手机版 → （问新消息时）百度资讯 → 百度 m → 360 → Bing → DuckDuckGo 逐级兜底；
+- 默认免 key：百度手机版 → 百度 m → 头条搜索 → 360 手机版 → 360 → Bing → DuckDuckGo
+  （问新消息时在百度 m 后面插一条百度资讯 ``tn=news``）；
 - 配了 ``TAVILY_API_KEY`` / ``SERPER_API_KEY`` 时优先用付费 API（key 不配就整段跳过）；
-- 多后端逐级兜底，全挂了才报错；
+- 多后端逐级兜底，全挂了才报错；验证码页用 ``SearchBlocked`` 明确区分（不当结果解析）；
 - 搜索逻辑抽成模块级 ``search``，测试时注入 MockTransport client，不联网。
 
 为什么把百度手机版排第一（实测，2026-12）：
 
-* ``www.baidu.com`` / ``www.so.com`` / ``www.sogou.com`` 会把服务器 IP 直接踢到验证码页
-  （seccaptcha、qcaptcha、captcha/?antip=wap_sh2），一条结果都拿不到；
+* ``www.baidu.com`` / ``www.so.com`` / ``www.sogou.com`` 用 PC UA 会把服务器 IP 踢到
+  验证码页（seccaptcha、qcaptcha、captcha/?antip=wap_sh2），一条结果都拿不到；
 * ``m.baidu.com/s?word=…`` 用手机 UA 能正常返回结果页 —— 搜「喝大水 练薄肌 睡大觉」
   第一位就是「喝大水、睡大觉、练薄肌」刷屏的原文，摘要里就带着解释；
 * 中文长句在 Bing 上会被切错词 —— 搜「终末地 火系干员」时 cn.bing 返回的是
   「终（汉语文字）_百度百科」，一条相关结果都没有；
 * DDG / Brave / Startpage / 公共 Searx 在国内基本连不上，只留作最后兜底。
+
+为什么必须有两个非百度入口（2026-12-10 实测）：
+
+* 百度会**按 IP 整段封**：连续搜几十次之后所有查询都只回 1.4 KB 的「百度安全验证」，
+  这时 ``_looks_like_captcha`` 直接判死、换后端，不要浪费一次解析；
+* 同一时刻 ``so.toutiao.com/search``（手机 UA + ``pd=synthesis``）和 ``m.so.com/s``
+  （手机 UA）都还能拿到真结果，而且头条对中文热梗的召回比 Bing 好一个量级 ——
+  搜「薄肌理论 提出者」第一条就是「所谓薄肌理论的提出者邵艾伦」；
+* 头条 / 360 手机版的结果链都是跳转（``/search/jump?...&url=<zlink>``、
+  ``m.so.com/jump?u=…``），纯解码就能还原真实地址，不用额外发请求。
 
 为什么还要一个资讯垂直（2026-12 实测）：
 
@@ -32,7 +43,7 @@ import os
 import re
 from dataclasses import dataclass
 from typing import Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -42,6 +53,7 @@ from ..core.text import clean_query, expand_query, polish_query, score_overlap
 
 __all__ = [
     "MOBILE_UA",
+    "SearchBlocked",
     "SearchHit",
     "WebSearchPlugin",
     "format_hits",
@@ -51,9 +63,15 @@ __all__ = [
     "parse_ddg_html",
     "parse_ddg_lite",
     "parse_so360",
+    "parse_so360_mobile",
+    "parse_toutiao",
     "resolve_so360_url",
     "search",
 ]
+
+
+class SearchBlocked(RuntimeError):
+    """后端把人踢进了验证码 / 反爬页：赶紧换下一个入口，别把验证页当结果解析。"""
 
 #: 头部结果与查询词的重合率低于这个值就认为「答非所问」，换下一个后端再试。
 #: 打分用的是剥掉口语壳子的关键词（``focus``）：cn.bing 对「终末地 火系干员」会回
@@ -125,8 +143,64 @@ def resolve_so360_url(client: httpx.Client, url: str) -> str:
     return target if target.startswith("http") else url
 
 
+def _unwrap_so360_mobile(url: str) -> str:
+    """``m.so.com/jump?u=<真实地址>`` → 真实地址；``u`` 是整串 URL，parse_qs 已经解过码。"""
+    parsed = urlparse(url)
+    if parsed.netloc.endswith("so.com") and parsed.path.startswith("/jump"):
+        target = parse_qs(parsed.query).get("u")
+        if target:
+            return target[0]
+    return url
+
+
+def _unwrap_toutiao(url: str) -> str:
+    """头条的 ``/search/jump?...&url=<zlink 包裹链>`` → 真实地址。
+
+    ``url`` 参数里套的是 ``article.zlink.toutiao.com/xxx?...&h5_url=<真实地址>``，
+    真实地址在 ``h5_url`` 里。两层都是纯解码，不用再发请求。
+    """
+    parsed = urlparse(url)
+    if not parsed.path.startswith("/search/jump"):
+        return url
+    outer = parse_qs(parsed.query).get("url")
+    if not outer:
+        return url
+    inner = parse_qs(urlparse(outer[0]).query).get("h5_url")
+    return inner[0] if inner else outer[0]
+
+
+#: 验证码 / 反爬页的特征：出现这些就说明这个入口废了，换下一个，别硬解析。
+_CAPTCHA_MARKERS = (
+    "百度安全验证",
+    "安全验证码",
+    "访问异常页面",
+    "请输入验证码",
+    "wappass",
+    "seccaptcha",
+    "验证身份",
+)
+
+
+def _looks_like_captcha(html: str) -> bool:
+    """页面是不是验证码页？
+
+    百度 / 360 / 搜狗的验证页只有 1~5 KB，标题里就写着「安全验证」；小的页面上再补一个
+    ``captcha`` 兜底。大页面里出现 ``captcha`` 往往是正常站点的脚本，不算。
+    """
+    if not html:
+        return False
+    head = html[:3000]
+    if any(marker in head for marker in _CAPTCHA_MARKERS):
+        return True
+    return len(html) < 20000 and "captcha" in head.lower()
+
+
 def _resolve_links(client: httpx.Client, hits: list[SearchHit]) -> list[SearchHit]:
-    return [SearchHit(hit.title, resolve_so360_url(client, hit.url), hit.snippet) for hit in hits]
+    out: list[SearchHit] = []
+    for hit in hits:
+        url = _unwrap_toutiao(_unwrap_so360_mobile(hit.url))
+        out.append(SearchHit(hit.title, resolve_so360_url(client, url), hit.snippet))
+    return out
 
 
 def _clean(text: str, limit: int = 200) -> str:
@@ -340,11 +414,98 @@ def _needs_news(query: str) -> bool:
     return any(int(match.group(0)) >= 2024 for match in _YEAR.finditer(text))
 
 
+def parse_so360_mobile(html: str, limit: int = 5) -> list[SearchHit]:
+    """解析 m.so.com 的结果页（``div.res-list``）。
+
+    手机版每条都带 ``data-pcurl``（真实地址），``<a>`` 里则是
+    ``m.so.com/jump?u=<真实地址>`` 的跳转 —— 两条路都留着，哪条有值用哪条。
+    标题在 ``h3.res-title``，摘要 ``p.summary``（都混着 ``<em>`` 高亮，按 get_text 拉平）。
+    """
+    soup = BeautifulSoup(html or "", "lxml")
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for block in soup.select("div.res-list"):
+        if (block.get("data-result-type") or "") == "ad":
+            continue
+        anchor = block.find("a", href=True)
+        url = (block.get("data-pcurl") or "").strip()
+        if not url and anchor is not None:
+            url = (anchor.get("href") or "").strip()
+        url = _unwrap_so360_mobile(url)
+        if not url.startswith("http") or url in seen:
+            continue
+        if urlparse(url).netloc.lower().endswith("so.com"):
+            continue  # 站内跳转（「相关搜索」）不算结果
+        title_node = block.select_one("h3.res-title") or block.find("h3")
+        title = _clean(title_node.get_text(" ") if title_node else "")
+        if not title:
+            continue
+        summary = block.select_one("p.summary")
+        snippet = _clean(summary.get_text(" ") if summary is not None else block.get_text(" "))
+        seen.add(url)
+        hits.append(SearchHit(title, url, snippet))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _tidy_toutiao_url(url: str) -> str:
+    """头条文章链后面挂着一长串埋点参数（``?channel=&in_ogs=…&utm_source=``），剪掉。
+
+    只对 ``/group/<id>`` 这种文章链动手，别的形态（zlink 包裹、站点首页）原样返回。
+    """
+    parsed = urlparse(url)
+    if parsed.netloc.lower().endswith("toutiao.com") and parsed.path.startswith("/group/"):
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return url
+
+
+#: 站内的「小视频合集」「搜索页」卡片指向搜索引擎自己，不是可引用的页面。
+_TOUTIAO_SELF_HOSTS = ("so.toutiao.com",)
+
+
+def parse_toutiao(html: str, limit: int = 5) -> list[SearchHit]:
+    """解析头条搜索（``so.toutiao.com/search``）的结果页。
+
+    每条的容器是 ``div.result-content``，标题在 ``div.l-card-title`` 里的 ``<a>`` 上；
+    那个 href 是 ``/search/jump?aid=…&jtoken=…&url=<zlink 包裹链>``，纯解码就能拿到
+    真实地址。头条对中文热梗 / 新近事件的召回比 Bing 好一个量级。
+    """
+    soup = BeautifulSoup(html or "", "lxml")
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for block in soup.select("div.result-content"):
+        anchor = block.select_one("div.l-card-title a[href]") or block.find("a", href=True)
+        if anchor is None:
+            continue
+        href = (anchor.get("href") or "").strip()
+        if not href:
+            continue
+        url = _tidy_toutiao_url(_unwrap_toutiao(urljoin("https://so.toutiao.com", href)))
+        if not url.startswith("http") or url in seen:
+            continue
+        if urlparse(url).netloc.lower() in _TOUTIAO_SELF_HOSTS:
+            continue
+        title = _clean(anchor.get_text(" "))
+        if not title:
+            continue
+        body = " ".join(block.get_text(" ").split())
+        if body.startswith(title):
+            body = body[len(title) :]
+        seen.add(url)
+        hits.append(SearchHit(title, url, _clean(body)))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
 def _fetch(client: httpx.Client, url: str, parser, query: str, limit: int, param: str = "q",
            headers: dict[str, str] | None = None) -> list[SearchHit]:
     """发一次搜索请求并解析；``param`` 不同站不一样（百度手机版是 ``word``）。"""
     response = client.get(url, params={param: query}, headers=headers)
     response.raise_for_status()
+    if _looks_like_captcha(response.text):
+        raise SearchBlocked("返回验证码页")
     return parser(response.text, limit)
 
 
@@ -373,6 +534,8 @@ def _fetch_baidu_news(client: httpx.Client, query: str, limit: int) -> list[Sear
         headers={"User-Agent": MOBILE_UA},
     )
     response.raise_for_status()
+    if _looks_like_captcha(response.text):
+        raise SearchBlocked("返回验证码页")
     return parse_baidu_news(response.text, limit)
 
 
@@ -388,8 +551,33 @@ def _fetch_baidu_m(client: httpx.Client, query: str, limit: int) -> list[SearchH
     )
 
 
+def _fetch_toutiao(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """头条搜索：中文热梗 / 新近新闻的召回明显好过 Bing，且不弹验证码。"""
+    response = client.get(
+        "https://so.toutiao.com/search",
+        params={"keyword": query, "pd": "synthesis"},
+        headers={"User-Agent": MOBILE_UA},
+    )
+    response.raise_for_status()
+    if _looks_like_captcha(response.text):
+        raise SearchBlocked("返回验证码页")
+    return parse_toutiao(response.text, limit)
+
+
+def _fetch_so360_mobile(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """360 手机版：``www.so.com`` 用 PC UA 会跳「访问异常页面」，手机 UA + m 站才给结果。"""
+    return _fetch(
+        client,
+        "https://m.so.com/s",
+        parse_so360_mobile,
+        query,
+        limit,
+        headers={"User-Agent": MOBILE_UA},
+    )
+
+
 def _fetch_so360(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
-    return _fetch(client, "https://www.so.com/s", parse_so360, query, limit)
+    return _fetch(client, "https://www.so.com/s", parse_so360, query, limit, headers={"User-Agent": MOBILE_UA})
 
 
 def _fetch_bing(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
@@ -441,6 +629,10 @@ def _serper(client: httpx.Client, query: str, limit: int, api_key: str) -> list[
 _BACKENDS: tuple[tuple[str, Callable[[httpx.Client, str, int], list[SearchHit]]], ...] = (
     ("baidu-mobile", _fetch_baidu_mobile),
     ("baidu-m", _fetch_baidu_m),
+    # 百度对本机 IP 会整段封进 seccaptcha（全部查询都只回 1.4 KB 的验证页），
+    # 这时候只有头条 / 360 手机版还能拿到真结果 —— 两个都不能省。
+    ("toutiao", _fetch_toutiao),
+    ("so360-mobile", _fetch_so360_mobile),
     ("so360", _fetch_so360),
     ("bing", _fetch_bing),
     ("duckduckgo-html", _fetch_ddg_html),
@@ -523,7 +715,11 @@ def search(
             ),
         )
 
-    raise RuntimeError("所有搜索后端均失败 → " + "; ".join(errors[-4:]))
+    raise RuntimeError(
+        "所有搜索入口都失败了（多半是本机 IP 被验证码封了）→ "
+        + "; ".join(errors[-4:])
+        + "；换一个更短、更独特的关键词再试一次，不要重复同一句查询。"
+    )
 
 
 class WebSearchPlugin(Plugin):

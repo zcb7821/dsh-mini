@@ -201,9 +201,62 @@ def terms(text: str) -> set[str]:
     return tokens
 
 
+def _compact(text: str) -> str:
+    """去掉空白与标点、统一小写：判「有没有对上」时这些字符只会碍事。"""
+    return re.sub(r"[\s\u3000" + re.escape(_PUNCT) + r"]+", "", (text or "").lower())
+
+
+def _longest_run(needle: str, haystack: str) -> tuple[int, int, int]:
+    """最长公共子串：返回 (长度, 在 needle 里的起止下标)。O(len·len) 的 DP，够用。"""
+    if not needle or not haystack:
+        return 0, 0, 0
+    best = 0
+    best_end = 0
+    previous = [0] * (len(haystack) + 1)
+    for i in range(1, len(needle) + 1):
+        current = [0] * (len(haystack) + 1)
+        for j in range(1, len(haystack) + 1):
+            if needle[i - 1] == haystack[j - 1]:
+                current[j] = previous[j - 1] + 1
+                if current[j] > best:
+                    best = current[j]
+                    best_end = i
+        previous = current
+    return best, best_end - best, best_end
+
+
+#: 少于两个字的重合算巧合（「终→终（汉语文字）」就是这么混进来的），不给分。
+_MIN_RUN = 2
+#: 最多挖掉几段：一句话里的实体 + 追问词一般不会超过四段。
+_MAX_RUNS = 4
+
+
+def _coverage(query: str, text: str) -> int:
+    """查询能被文本覆盖多少个字符（贪心取最长公共子串，逐段挖掉，不重复计分）。"""
+    matched = 0
+    for _ in range(_MAX_RUNS):
+        length, start, end = _longest_run(query, text)
+        if length < _MIN_RUN:
+            break
+        matched += length
+        query = query[:start] + "\x00" * (end - start) + query[end:]
+    return matched
+
+
 def score_overlap(query: str, title: str) -> float:
-    """标题与查询的词元重合率（0~1）。"""
-    q = terms(query)
+    """查询被标题/摘要覆盖的比例（0~1）。
+
+    老做法是「词元重合数 / 词元总数」—— 查询一长就必然没分：搜
+    「北京中轴线**列入世界遗产名录**的年份和编号」时，标题「北京中轴线_百度百科」
+    只命中 2-gram 的一小部分，重合率掉到 11%，于是工具反过来劝模型「换更具体的关键词」，
+    模型白烧一轮。改成**最长公共子串覆盖率**后：实体「北京中轴线」(5) + 短语
+    「列入世界遗产名录」(8) 都算命中，同一句话能拿到 70%+，判断的是「文本讲的是不是
+    这件事」，而不是「字符数对不对得上」。
+    """
+    q = _compact(query)
     if not q:
         return 0.0
-    return len(q & terms(title)) / len(q)
+    t = _compact(title)
+    if not t:
+        return 0.0
+    return min(1.0, _coverage(q, t) / len(q))

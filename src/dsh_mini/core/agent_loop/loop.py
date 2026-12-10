@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from ..agent.known_event_types import ASSISTANT, ERROR, FINAL, REQUEST, TOOL_CALL, TOOL_RESULT, USER
@@ -87,12 +88,17 @@ def run_loop(agent: "Agent", user_text: str) -> str:
             scope.emit(FINAL, content=answer, steps=step, elapsed_ms=scope.elapsed_ms)
             return answer
 
-        for call in response.tool_calls:
-            if agent.budget_seconds is not None and scope.elapsed_ms >= agent.budget_seconds * 1000:
-                # 预算到点了：剩下的工具不再执行，直接收尾（未完成的调用由准备流水线补洞）
-                return _final_answer(agent, scope, reason=f"时间预算（{agent.budget_seconds:.0f} 秒）用尽")
+        calls = list(response.tool_calls)
+        if agent.budget_seconds is not None and scope.elapsed_ms >= agent.budget_seconds * 1000:
+            # 预算到点了：这批工具一个都不执行，直接收尾（未完成的调用由准备流水线补洞）
+            return _final_answer(agent, scope, reason=f"时间预算（{agent.budget_seconds:.0f} 秒）用尽")
+
+        # 先把调用事件按顺序发出去（轨迹里「谁被调用」的顺序 = 模型给顺序），
+        # 再执行、再按同样顺序回灌结果：并行执行不会打乱轨迹顺序。
+        for call in calls:
             scope.emit(TOOL_CALL, id=call.id, name=call.name, arguments=call.arguments, step=step)
-            result = agent.tools.execute(call.name, call.arguments)
+
+        for call, result in zip(calls, _execute_calls(agent, calls)):
             content = agent.truncate_tool_output(result.content)
             scope.emit(
                 TOOL_RESULT,
@@ -106,6 +112,21 @@ def run_loop(agent: "Agent", user_text: str) -> str:
             session.add_tool(call.id, content)
 
         session.trim()
+
+
+#: 一轮里最多并行几个工具。搜索 / 抓取都是纯 I/O，并发跑一轮能省掉一半以上等待时间
+#: —— 评测给的单题时间是硬上限，省下来的时间就是多一次检索的机会。
+_MAX_PARALLEL_TOOLS = 4
+
+
+def _execute_calls(agent: "Agent", calls: list) -> list:
+    """执行一轮里的所有工具调用；多个调用且互不依赖时并发跑。"""
+    if len(calls) == 1:
+        call = calls[0]
+        return [agent.tools.execute(call.name, call.arguments)]
+    with ThreadPoolExecutor(max_workers=min(len(calls), _MAX_PARALLEL_TOOLS)) as pool:
+        futures = [pool.submit(agent.tools.execute, call.name, call.arguments) for call in calls]
+        return [future.result() for future in futures]
 
 
 def _final_answer(agent: "Agent", scope: AgentScope, reason: str) -> str:

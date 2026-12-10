@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from dsh_mini.core.agent import Agent
 from dsh_mini.core.llm import LLMError, LLMResponse, ToolCall
 from dsh_mini.core.plugin import Runtime
@@ -75,6 +77,41 @@ def test_agent_executes_tool_then_answers():
     # 工具 schema 已传给模型，且第二轮带上了 tool 结果
     assert model.requests[0]["tools"][0]["type"] == "function"
     assert model.requests[1]["messages"][-1]["role"] == "tool"
+
+
+def test_agent_runs_parallel_tool_calls_concurrently():
+    """同一轮里的多个调用要并发执行：串行会把时间预算全烧在等网络上。
+
+    用 Barrier(2) 证明并发 —— 串行执行时第一个调用永远等不到第二个，只能超时抛错。
+    """
+    barrier = threading.Barrier(2, timeout=5)
+    model = ScriptedModel(
+        [
+            LLMResponse(
+                content="我同时查两件事",
+                tool_calls=[
+                    ToolCall(id="c1", name="echo", arguments='{"text": "a"}'),
+                    ToolCall(id="c2", name="echo", arguments='{"text": "b"}'),
+                ],
+            ),
+            LLMResponse(content="两件事都查完了"),
+        ]
+    )
+    agent = build_agent(model)
+    original = agent.tools.execute
+
+    def rendezvous(name, arguments):
+        barrier.wait()  # 串行时这里会超时 → BrokenBarrierError
+        return original(name, arguments)
+
+    agent.tools.execute = rendezvous
+
+    answer = agent.run("并发查两件事")
+
+    assert answer == "两件事都查完了"
+    tool_messages = [message for message in agent.session.raw() if message.role == "tool"]
+    assert [message.tool_call_id for message in tool_messages] == ["c1", "c2"]  # 顺序仍按模型给的
+    assert [message.content for message in tool_messages] == ["echo: a", "echo: b"]
 
 
 def test_agent_returns_direct_answer_without_tools():

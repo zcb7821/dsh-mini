@@ -9,12 +9,16 @@ from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
 from dsh_mini.plugins.web_fetch import extract_text, fetch_page
 from dsh_mini.plugins.web_search import (
+    SearchBlocked,
+    _looks_like_captcha,
     _needs_news,
     parse_baidu_mobile,
     parse_baidu_news,
     parse_bing,
     parse_ddg_html,
     parse_so360,
+    parse_so360_mobile,
+    parse_toutiao,
     resolve_so360_url,
     search,
 )
@@ -104,9 +108,69 @@ BAIDU_NEWS_HTML = """
 """
 
 
+# 360 手机版（m.so.com）：真实地址在 data-pcurl 里，另一种写法是 /jump?u=<真实地址>；
+# 标题 / 摘要是 h3.res-title 和 p.summary，高亮用 <em>
+SO360_MOBILE_HTML = """
+<html><body>
+  <div class="g-card res-list og" data-pcurl="https://www.xueqiu.com/3542098077/409309456">
+    <a class="alink" href="https://m.so.com/jump?u=https%3A%2F%2Fwww.xueqiu.com%2F3542098077%2F409309456&amp;m=554fe2">
+      <h3 class="res-title">黄毛和<em>薄肌理论</em>是由孙宇晨<em>提出</em>的</h3>
+      <p class="g-main summary">薄肌理论的核心是降低外在形象和社交心理的维护成本</p>
+    </a>
+  </div>
+  <div class="g-card res-list og">
+    <a class="alink" href="https://m.so.com/jump?u=https%3A%2F%2Fweibo.com%2F2%2Fdetail%2F5351772982086592&amp;m=b04025">
+      <h3 class="res-title">薄肌理论：2026年爆火的网络热梗</h3>
+      <p class="g-main summary">由博主邵艾伦系统提出推广，和大水理论、大睡理论并称</p>
+    </a>
+  </div>
+</body></html>
+"""
+
+# 头条搜索（so.toutiao.com）：容器是 div.result-content，标题在 div.l-card-title 的 <a> 上，
+# 跳转链 /search/jump?...&url=<zlink 链>，zlink 链里再用 h5_url 带真实地址
+TOUTIAO_HTML = """
+<html><body>
+  <div class="result bg-page1" id="results">
+    <div class="result-content" id="card_0">
+      <div class="l-card-title h3">
+        <a href="/search/jump?aid=1455&amp;jtoken=abc&amp;url=https%3A%2F%2Farticle.zlink.toutiao.com%2FJ4dQM%3Falert%3D0%26h5_url%3Dhttps%253A%252F%252Ftoutiao.com%252Fgroup%252F7714207135189484058%252F">
+          练薄肌改命，先进了医院
+        </a>
+      </div>
+      <div class="l-text">所谓“薄肌理论”的提出者邵艾伦，本身是个英语博主 华商网 12月1日</div>
+    </div>
+    <div class="result-content" id="card_1">
+      <div class="l-card-title h3">
+        <a href="/search/jump?aid=1455&amp;jtoken=def&amp;url=https%3A%2F%2Farticle.zlink.toutiao.com%2Fx9KpQ">
+          薄肌俱乐部：从网络热梗到校园健身社群
+        </a>
+      </div>
+      <div class="l-text">百万粉丝博主邵艾伦自封“薄肌教父”</div>
+    </div>
+    <div class="result-content" id="card_2">
+      <div class="l-card-title h3">
+        <a href="/search/jump?aid=1455&amp;jtoken=ghi&amp;url=https%3A%2F%2Ftoutiao.com%2Fgroup%2F7708701107194741282%2F%3Fchannel%3D%26in_ogs%3D%26utm_source%3Dsearch">
+          喝大水、睡大觉、练薄肌：这届年轻人的极简养生
+        </a>
+      </div>
+      <div class="l-text">九个字拼成一套低成本极简养生真言</div>
+    </div>
+    <div class="result-content" id="card_3">
+      <div class="l-card-title h3">
+        <a href="/search/jump?aid=1455&amp;jtoken=jkl&amp;url=https%3A%2F%2Fso.toutiao.com%2Fsearch%3Fpd%3Dxiaoshipin">
+          喝大水 练薄肌 睡大觉 原视频 - 小视频
+        </a>
+      </div>
+      <div class="l-text">合集 16 个视频</div>
+    </div>
+  </div>
+</body></html>
+"""
+
+
 def make_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
-
 
 # --------------------------------------------------------------------- parsing
 def test_parse_ddg_html_unwraps_redirect_and_respects_limit():
@@ -171,6 +235,83 @@ def test_parse_baidu_news_takes_real_links_and_drops_self_links():
 
 def test_parse_baidu_news_respects_limit():
     assert len(parse_baidu_news(BAIDU_NEWS_HTML, limit=1)) == 1
+
+
+def test_parse_so360_mobile_reads_data_pcurl_and_unwraps_jump():
+    hits = parse_so360_mobile(SO360_MOBILE_HTML)
+
+    assert [hit.url for hit in hits] == [
+        "https://www.xueqiu.com/3542098077/409309456",  # data-pcurl 优先
+        "https://weibo.com/2/detail/5351772982086592",  # 没有就解 /jump?u=
+    ]
+    assert hits[0].title == "黄毛和 薄肌理论 是由孙宇晨 提出 的"  # <em> 高亮被拉平
+    assert "维护成本" in hits[0].snippet
+
+
+def test_parse_so360_mobile_respects_limit():
+    assert len(parse_so360_mobile(SO360_MOBILE_HTML, limit=1)) == 1
+
+
+def test_parse_toutiao_unwraps_double_encoded_jump():
+    hits = parse_toutiao(TOUTIAO_HTML)
+
+    assert hits[0].url == "https://toutiao.com/group/7714207135189484058/"  # url → h5_url 两层解码
+    assert hits[0].title == "练薄肌改命，先进了医院"
+    assert "邵艾伦" in hits[0].snippet
+    assert hits[1].url == "https://article.zlink.toutiao.com/x9KpQ"  # 没有 h5_url 就停在 zlink
+    # 文章链上的埋点参数被剪掉，站内「小视频合集」卡片被丢掉
+    assert hits[2].url == "https://toutiao.com/group/7708701107194741282/"
+    assert all("so.toutiao.com" not in hit.url for hit in hits)
+
+
+def test_parse_toutiao_respects_limit():
+    assert len(parse_toutiao(TOUTIAO_HTML, limit=1)) == 1
+
+
+def test_looks_like_captcha_only_flags_small_verification_pages():
+    assert _looks_like_captcha("<html><title>百度安全验证</title></html>")
+    assert _looks_like_captcha("<html><body><h1>访问异常页面</h1>captcha</body></html>")
+    # 大页面里出现 captcha 字样是正常站点脚本，不能误判
+    assert not _looks_like_captcha("<html><script>var captcha = 1;</script>" + "x" * 30000 + "</html>")
+    assert not _looks_like_captcha(SO360_MOBILE_HTML)
+
+
+def test_search_falls_through_baidu_ip_block_to_toutiao():
+    """百度按 IP 整段封（任何查询都回验证页）时，头条要能顶上。"""
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if "baidu.com" in request.url.host:
+            return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+        if request.url.host == "so.toutiao.com":
+            return httpx.Response(200, text=TOUTIAO_HTML)
+        return httpx.Response(200, text="<html><body>空</body></html>")
+
+    result = search(make_client(handler), "薄肌理论 提出者")
+
+    assert "搜索后端: toutiao" in result
+    assert "https://toutiao.com/group/7714207135189484058/" in result
+    assert hosts[:3] == ["www.baidu.com", "m.baidu.com", "so.toutiao.com"]
+    assert len(hosts) == 3  # 头条命中即停
+
+
+def test_search_falls_back_to_so360_mobile_without_extra_requests():
+    """头条也挂了就继续往下走；360 手机版的地址是纯解码出来的，不该再发跳转请求。"""
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "m.so.com":
+            return httpx.Response(200, text=SO360_MOBILE_HTML)
+        return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+
+    result = search(make_client(handler), "薄肌理论 提出者")
+
+    assert "搜索后端: so360-mobile" in result
+    assert "https://weibo.com/2/detail/5351772982086592" in result
+    assert hosts[-1] == "m.so.com"
+    assert "m.so.com/jump" not in result  # 跳转链已还原
 
 
 def test_needs_news_gates_on_topic_recency():
@@ -281,7 +422,7 @@ def test_search_raises_after_all_backends_fail():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("网络不可用", request=request)
 
-    with pytest.raises(RuntimeError, match="所有搜索后端均失败"):
+    with pytest.raises(RuntimeError, match="所有搜索入口都失败了"):
         search(make_client(handler), "dsh")
 
 
