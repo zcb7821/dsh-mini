@@ -22,6 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# web_fetch 抓 PDF（港交所 / 巨潮公告、券商研报）时用到；没装也能跑，只是 PDF 会提示改搜摘要。
+pdf = ["pypdf>=4.0"]
 
 [project.scripts]
 dsh-mini = "dsh_mini.cli:main"

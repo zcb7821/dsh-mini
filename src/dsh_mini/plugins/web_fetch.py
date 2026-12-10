@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 
 import httpx
@@ -18,7 +19,7 @@ from ..core.plugin import Context, Plugin
 from ..core.text import looks_like_block_page
 from .web_images import extract_images
 
-__all__ = ["WebFetchPlugin", "extract_text", "fetch_page"]
+__all__ = ["WebFetchPlugin", "extract_text", "fetch_page", "looks_like_pdf", "pdf_to_text"]
 
 
 USER_AGENT = (
@@ -72,6 +73,56 @@ def _captcha_hint(url: str, final_url: str) -> str:
 
 
 
+_PDF_MAX_PAGES = 8
+
+#: 抓不动 PDF 时给模型的替代路径。港交所 / 巨潮的业绩公告都是 PDF，
+#: 而「上市开支」这类数字只写在公告附注里，网页转述往往没有。
+_PDF_FAILED_HINT = (
+    "抓取失败：{url} 是 PDF，但正文没能解析出来（可能是扫描件或加密文件）。\n"
+    "改走这两条：1) 用 web_search 搜「{topic}」+ 关键词（如「上市开支」「附注」），"
+    "财经媒体 / 雪球 / 微信的转述里经常直接带数字；"
+    "2) 换该公司的网页版业绩稿（投资者关系页 / 富途 / 新浪财经公告频道）。"
+)
+
+
+def looks_like_pdf(content_type: str, url: str, head: bytes) -> bool:
+    """判断响应是不是 PDF：看 content-type、路径后缀，再看文件头 ``%PDF-``。"""
+    if "pdf" in (content_type or "").lower():
+        return True
+    if (url or "").lower().split("?")[0].endswith(".pdf"):
+        return True
+    return (head or b"")[:5] == b"%PDF-"
+
+
+def pdf_to_text(data: bytes, max_chars: int = 6000, max_pages: int = _PDF_MAX_PAGES) -> str:
+    """抽 PDF 正文（只读前 ``max_pages`` 页，够公告的关键附注用）。
+
+    依赖 pypdf，缺依赖或解析失败都返回空串，让调用方给「改搜摘要」的提示，
+    而不是把异常抛给模型。扫描件（没有文字层）同样会返回空串。
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError:  # pragma: no cover - 环境里没装 pypdf
+        return ""
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:  # noqa: BLE001 - 解不开就按扫描件处理
+                return ""
+        chunks = []
+        for page in list(reader.pages)[:max_pages]:
+            chunks.append(page.extract_text() or "")
+    except Exception:  # noqa: BLE001 - 损坏的 PDF 不该让工具崩
+        return ""
+    lines = [" ".join(line.split()) for line in "\n".join(chunks).splitlines()]
+    text = "\n".join(line for line in lines if line)
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n…（PDF 已截断，抽取长度 {len(text)} 字符）"
+    return text
+
+
 def extract_text(html: str, max_chars: int = 6000) -> str:
     """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）。"""
     soup = BeautifulSoup(html or "", "lxml")
@@ -107,8 +158,15 @@ def fetch_page(
         # 看到一行英文错误名，它往往就换个 URL 再撞一次；这里直接给「下一步怎么办」。
         return _status_hint(url, exc)
     content_type = response.headers.get("content-type", "")
+    # 港交所 / 巨潮的公告、券商研报都是 PDF：正文只能靠解析，不能按 HTML 处理。
+    if looks_like_pdf(content_type, str(response.url), response.content[:8]):
+        body = pdf_to_text(response.content, max_chars)
+        if not body:
+            topic = url.split("//")[-1].split("?")[0][:80]
+            return _PDF_FAILED_HINT.format(url=url, topic=topic)
+        return f"URL: {response.url}\n\n[PDF 正文]\n{body}"
     if "html" not in content_type and "text" not in content_type and content_type:
-        raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text）")
+        raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text / pdf）")
     if looks_like_block_page(response.text):
         return _captcha_hint(url, str(response.url))
     body = extract_text(response.text, max_chars)
@@ -142,6 +200,7 @@ class WebFetchPlugin(Plugin):
             name="web_fetch",
             description=(
                 "抓取指定网页并返回正文纯文本（已去除脚本 / 导航），用于精读搜索结果。"
+                "PDF（港交所 / 巨潮公告、研报）会直接抽文字层。"
                 "需要页面里的配图时把 include_images 设成 true。"
             ),
             parameters={

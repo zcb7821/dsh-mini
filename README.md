@@ -342,6 +342,13 @@ D:\dsh-mini-main\run-agent.exe --offline prompt "你好"
 - `plugins/web_fetch.py`：httpx 抓页（跟随跳转、超时、可选代理）→ bs4 去掉
   `script/style/nav/footer/...` → 抽取标题 + 正文 → 按 `max_chars` 截断（附原始长度提示）。
   非 `http(s)` 协议、二进制 content-type 直接报可读错误。
+  **PDF 也吃**：`looks_like_pdf()` 认 content-type / `.pdf` 后缀 / `%PDF-` 文件头，
+  命中就交给 `pdf_to_text()`（pypdf，只读前 8 页够看公告附注），返回
+  `[PDF 正文]`；扫描件（没有文字层）或损坏文件返回空串，换成
+  「公告里没有就搜财经媒体转述 / 看投资者关系页」的提示，不抛异常。
+  这一条是为了港股那种题：`MiniMax 中期业绩的上市开支` 只写在港交所公告 PDF 的附注里，
+  网页转述一概没有，以前 `web_fetch` 直接报「不支持的内容类型」，模型只能放弃。
+  没装 `pypdf` 也不影响装包（`pip install dsh-mini[pdf]` 才需要）。
 - `plugins/__init__.py`：`PLUGIN_CATALOG` 里登记三个类（`web_search` / `web_fetch` / `web_images`）；
   `presets.py` 里加 `web` / `research` / `media`。
 
@@ -492,7 +499,7 @@ CLI 参数来源（标准输入 GBK 兜底 / `@文件`）。
 
 - `web_search` 依赖搜索引擎的 HTML 结构，对方改版会导致解析失效（已做多后端兜底）；
   国内网络访问 DuckDuckGo 不稳时，配 `DSH_MIN_PROXY` 或只用 Bing 后端。
-- `web_fetch` 不做 JS 渲染，也不解析 PDF / 图片。
+- `web_fetch` 不做 JS 渲染；PDF 只能抽有文字层的那种（扫描件要 OCR，暂不支持）。
 - `web_images` 靠关键词检索，不是以图搜图；抖音 / 小红书这类带签名时效的图链会过期，
   想长期保存就传 `download_dir` 落盘。cn.bing 的中文图片结果相关性差，只作兜底。
 - 参考实现里的 `attachment`（附件）、`interaction`（富交互）、`typer`（类型化 RPC）

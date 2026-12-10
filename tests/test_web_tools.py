@@ -7,7 +7,12 @@ import pytest
 
 from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
-from dsh_mini.plugins.web_fetch import extract_text, fetch_page
+from dsh_mini.plugins.web_fetch import (
+    extract_text,
+    fetch_page,
+    looks_like_pdf,
+    pdf_to_text,
+)
 from dsh_mini.plugins.web_search import (
     SearchBlocked,
     _looks_like_captcha,
@@ -681,14 +686,69 @@ def test_fetch_page_turns_404_into_next_step():
 def test_fetch_page_rejects_non_http_scheme_and_binary_content():
     client = make_client(
         lambda request: httpx.Response(
-            200, text="%PDF", headers={"content-type": "application/pdf"}
+            200, content=b"\x89PNG\r\n\x1a\n", headers={"content-type": "image/png"}
         )
     )
 
     with pytest.raises(ValueError, match="http"):
         fetch_page(client, "file:///etc/passwd")
     with pytest.raises(ValueError, match="不支持的内容类型"):
-        fetch_page(client, "https://example.com/a.pdf")
+        fetch_page(client, "https://example.com/a.png")
+
+
+# ------------------------------------------------------------------------- PDF
+#: 一个真 PDF（PyMuPDF 生成，带文字层），用来验证公告类文件能被读出来。
+PDF_BYTES = __import__("base64").b64decode(
+    b"JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguNgoKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFIvSW5mbzw8L1Byb2R1Y2VyKE11UERGIDEuMjguNik+Pj4+CmVuZG9iagoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1s0IDAgUl0+PgplbmRvYmoKCjMgMCBvYmoKPDwvRm9udDw8L2hlbHYgNSAwIFI+Pj4+CmVuZG9iagoKNCAwIG9iago8PC9UeXBlL1BhZ2UvTWVkaWFCb3hbMCAwIDU5NSA4NDJdL1JvdGF0ZSAwL1Jlc291cmNlcyAzIDAgUi9QYXJlbnQgMiAwIFIvQ29udGVudHNbNiAwIFJdPj4KZW5kb2JqCgo1IDAgb2JqCjw8L1R5cGUvRm9udC9TdWJ0eXBlL1R5cGUxL0Jhc2VGb250L0hlbHZldGljYS9FbmNvZGluZy9XaW5BbnNpRW5jb2Rpbmc+PgplbmRvYmoKCjYgMCBvYmoKPDwvTGVuZ3RoIDExMi9GaWx0ZXIvRmxhdGVEZWNvZGU+PgpzdHJlYW0KeNoVir0KAkEQg/t5inkD52c344JYCDZ2B9MdVuceFlrY+PyOBEKSL/ShS5KylJSbcMA433R4zteXVTl3Xk9twwiPhoGJMEGPY5Rjhld2E1ebjiKP+mylgR3TpPdeFK3af9Ww8PM9b3RNWugHBQkc8wplbmRzdHJlYW0KZW5kb2JqCgp4cmVmCjAgNwowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDEyMCAwMDAwMCBuIAowMDAwMDAwMTcyIDAwMDAwIG4gCjAwMDAwMDAyMTMgMDAwMDAgbiAKMDAwMDAwMDMyMCAwMDAwMCBuIAowMDAwMDAwNDA5IDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgNy9Sb290IDEgMCBSL0lEWzxDMzg2QzNBOTdBQzNBNDc3NzdDMkEwMTVDM0FFN0ZDMz48REIxMkIwRDRFRUZFMzUwMDY3MkNCNTU5REM3MTZBODI+XT4+CnN0YXJ0eHJlZgo1OTAKJSVFT0YK"
+)
+
+
+def test_looks_like_pdf_uses_content_type_suffix_and_magic():
+    assert looks_like_pdf("application/pdf", "https://x/a", b"") is True
+    assert looks_like_pdf("application/octet-stream", "https://x/a.PDF?x=1", b"") is True
+    assert looks_like_pdf("", "https://x/a", b"%PDF-1.7\n") is True
+    assert looks_like_pdf("text/html", "https://x/a", b"<html>") is False
+
+
+def test_pdf_to_text_reads_announcement_paragraphs():
+    text = pdf_to_text(PDF_BYTES, max_chars=400)
+
+    assert "Listing expenses 1.6 million US dollars" in text
+
+
+def test_pdf_to_text_degrades_on_broken_file():
+    """损坏 / 扫描件不该抛异常，返回空串让 fetch_page 给替代路径。"""
+    assert pdf_to_text(b"%PDF-1.4 not really a pdf") == ""
+    assert pdf_to_text(b"") == ""
+
+
+def test_fetch_page_reads_pdf_announcement():
+    """港交所公告是 PDF：以前直接抛「不支持的内容类型」，模型只能干瞪眼。"""
+    client = make_client(
+        lambda request: httpx.Response(
+            200, content=PDF_BYTES, headers={"content-type": "application/pdf"}
+        )
+    )
+
+    result = fetch_page(client, "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0930/a.pdf")
+
+    assert "[PDF 正文]" in result
+    assert "Listing expenses 1.6 million US dollars" in result
+    assert "URL: https://www1.hkexnews.hk" in result
+
+
+def test_fetch_page_pdf_without_text_layer_points_to_search():
+    client = make_client(
+        lambda request: httpx.Response(
+            200, content=b"%PDF-1.4 scanned", headers={"content-type": "application/pdf"}
+        )
+    )
+
+    result = fetch_page(client, "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0930/a.pdf")
+
+    assert "PDF" in result
+    assert "web_search" in result
+    assert "投资者关系" in result
 
 
 # ------------------------------------------------------------------- 预设装配
