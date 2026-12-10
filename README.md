@@ -4,9 +4,10 @@
 
 它把 `deepseek-harness`（TypeScript + Cordis）的核心思想压缩成几百行 Python：
 **一切都是插件**，内核只提供「插件管理器 + 工具注册表 + agent 循环 + 会话管理」，
-能力（内置工具、联网搜索、网页抓取）全部以插件形式接入，用 preset 组合。
+能力（内置工具、联网搜索、网页抓取、图片 / GIF 检索）全部以插件形式接入，用 preset 组合。
 
-`web_search` / `web_fetch` 就是纯插件扩展：**core 一行没改**。
+`web_search` / `web_fetch` / `web_images` 就是纯插件扩展：**core 一行没改**。
+
 
 ## 目录结构
 
@@ -14,14 +15,14 @@
 dsh-mini/
 ├── pyproject.toml              # src 布局 + pytest pythonpath=src
 ├── README.md
-├── .env.example                # DEEPSEEK_API_KEY / TAVILY_API_KEY
+├── .env.example                # DEEPSEEK_API_KEY / TAVILY_API_KEY / SERPER_API_KEY
 ├── docs/screenshots/           # lab3-tui.png（终端界面截图）
 ├── scripts/demo_lab3.py        # 离线录制 TUI → HTML/SVG → 截图
 ├── src/dsh_mini/
 │   ├── __main__.py             # python -m dsh_mini
 │   ├── cli.py                  # typer 命令行：presets / plugins / tools / call / chat
 │   ├── tui.py                  # rich + prompt_toolkit 终端界面
-│   ├── presets.py              # minimal / web / research
+│   ├── presets.py              # minimal / web / research / media
 │   ├── core/                   # ← 内核，加能力零改动
 │   │   ├── plugin.py           # Plugin / Context / Runtime
 │   │   ├── agent/
@@ -45,6 +46,8 @@ dsh-mini/
 │   │   │   ├── ref.py              # 会话引用
 │   │   │   └── request_header.py   # 请求头拼装
 │   │   ├── system_prompt/__init__.py   # DEFAULT_SYSTEM_PROMPT + build_system_prompt
+│   │   ├── knowledge/memes.py      # 网络热梗表（梗是什么 / 出自哪 / 该搜什么）
+│   │   ├── text/query_text.py      # 查询清洗：去壳子 / 切词 / 相关度打分
 │   │   └── tools/
 │   │       ├── base.py         # Tool 协议 + JSON Schema 参数
 │   │       ├── registry.py     # ToolRegistry（register / names / describe / call）
@@ -52,8 +55,10 @@ dsh-mini/
 │   └── plugins/                # ← 加能力只动这里
 │       ├── __init__.py         # PLUGIN_CATALOG
 │       ├── session.py          # 把 Session 注册成 session 服务
-│       ├── web_search.py       # 免 key 搜索（Bing 优先，DDG html/lite 兜底，可选 Tavily）
-│       └── web_fetch.py        # httpx + bs4 抓正文，按字符截断
+│       ├── web_search.py       # 免 key 搜索（360 优先，Bing / DDG 兜底，可选 Tavily / Serper）
+│       ├── web_fetch.py        # httpx + bs4 抓正文，按字符截断（可选带页面图片）
+│       ├── web_images.py       # 图片 / GIF 三后端检索 + 重排 + 可选下载
+│       └── query_plan.py       # 口语问题 → 检索式（去壳子 / 意图识别 / 梗词补充词）
 ├── scripts/                    # 演示 / 自检 / 截图脚本
 │   ├── demo_lab3.py            # 离线录制 TUI，导出 HTML/SVG 截图
 │   ├── demo_lab4.py            # 联网自检：agent 真的会调 web_search / web_fetch
@@ -61,7 +66,7 @@ dsh-mini/
 │   └── fill_report_template.py # 直接在报告模板上按章节填写（可各出一份）
 ├── run-chat.cmd                # 双击启动聊天界面（桌面快捷方式指向它）
 ├── docs/实验报告.md            # 实验报告源文件（docx 由上面脚本生成）
-└── tests/                      # 62 个用例，全部离线
+└── tests/                      # 118 个用例，全部离线
 ```
 
 ## 和参考实现（dsh）的对应关系
@@ -89,16 +94,21 @@ python -m pip install -e .
 cp .env.example .env    # Windows: copy .env.example .env
 
 # 3) 看看有什么
-dsh-mini presets                 # minimal / web / research
+dsh-mini presets                 # minimal / web / research / media
 dsh-mini plugins                 # 插件目录（含版本与依赖）
 dsh-mini tools -p web            # 某预设下注册的工具 + JSON Schema
 
 # 4) 不经过模型，直接调工具（最快验证联网是否通）
 dsh-mini call web_search '{"query": "deepseek harness"}'
 dsh-mini call web_fetch '{"url": "https://example.com", "max_chars": 500}'
+dsh-mini call web_images '{"query": "奶娃闪身步gif图片链接"}'        # 找梗图 / GIF
+dsh-mini call page_images '{"url": "https://www.gamersky.com/", "limit": 5}'  # 抽页面配图
 
-# Windows PowerShell 会把 JSON 里的双引号吞掉，改用 - 从标准输入读：
-# '{"query": "deepseek harness"}' | dsh-mini call web_search - -p web
+# Windows PowerShell 会把 JSON 里的双引号吞掉，改从标准输入读：
+# '{"query": "deepseek harness"}' | python -m dsh_mini call web_search - -p web
+
+# 中文关键词最稳的写法：JSON 存成 UTF-8 文件，用 @文件 传（见下方说明）
+python -m dsh_mini call web_images "@C:\Users\Administrator\args.json" -p media
 
 # 5) 进聊天界面
 dsh-mini chat -p web             # 有 DEEPSEEK_API_KEY 时用真实模型
@@ -107,6 +117,13 @@ dsh-mini chat -p minimal --offline   # 无 key：离线模型演示工具链路
 # 6) 一条命令自检联网链路（不需要 key，工具走真实网络）
 python scripts/demo_lab4.py
 ```
+
+> **Windows 下 `call` 怎么传 JSON**：PowerShell 会吞掉命令行里的双引号，所以支持三种写法 ——
+> 直接写在参数里（cmd / Git Bash 可用）、`-` 从标准输入读（管道）、`@文件` 从 UTF-8 JSON 文件读。
+> 管道中文变问号时，先执行
+> `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)`；
+> 懒得折腾就把参数存成 UTF-8 的 `args.json` 用 `@args.json`（最省事，中文不会丢）。
+> 程序读标准输入时会按 UTF-8 / GBK 自动兜底解码，所以 cmd 里 `chcp 936` 也能用。
 
 三种打开界面的方式（效果一样）：
 
@@ -166,39 +183,147 @@ python scripts/md_to_docx.py docs/实验报告.md -o "D:/202408384242-张呈博-
 新增能力只动了三处，全在插件层：
 
 - `plugins/web_search.py`：后端按顺序尝试
-  `tavily（配了 key 才用）→ cn.bing.com → html.duckduckgo.com → lite.duckduckgo.com`，
+  `tavily / serper（配了 key 才用）→ www.so.com → cn.bing.com → html.duckduckgo.com → lite.duckduckgo.com`，
   任一后端拿到结果就返回，全失败才抛 `RuntimeError`，且错误信息带上每个后端的原因。
-  免 key 可用；解析逻辑是纯函数（`parse_bing` / `parse_ddg_html` / `parse_ddg_lite`）。
-  Bing 排在最前是因为国内可直连（实测 DuckDuckGo 连接超时），连接阶段只等 5s 就换下一个。
+  免 key 可用；解析逻辑是纯函数（`parse_so360` / `parse_bing` / `parse_ddg_html` / `parse_ddg_lite`）。
+  **360 排在最前**是因为中文长句在 Bing 上会被切错词：搜「终末地 火系干员」时 cn.bing 回的是
+  「终（汉语文字）_百度百科」，而 `www.so.com` 能直接拿到「终末地 V1.1 火系全角色养成攻略」；
+  DDG 在国内基本连不上，只留作最后兜底。360 的广告位也带 `res-list`，靠 `data-result-type` 过滤。
+- 工具侧还会兜一层**整句清洗**（`core/text/query_text.py` 的 `polish_query`）：
+  真实模型偶尔会把「牛来是啥原因急得喊妈妈？」整句丢进来，中文搜索引擎对这种长句切词很差，
+  先去掉「是啥原因 / 对吗 / 帮我」这类壳子再发请求；已经是关键词（`qwen3 1.7B gsm8k`）就原样保留。
+- **相关度验收，不只是「拿到结果就用」**：`_relevance()` 算头部结果与查询词的词元重合率，
+  低于 34% 就认为这个后端在答非所问（Bing 拿「终」的百科词条回「终末地 火系干员」就是 0%），
+  继续问下一个后端；所有后端都不够相关时仍返回重合率最高的那批，但开头补一行
+  `注意: 这些结果和查询词的重合度只有 0%…`，模型看到后会换更具体的关键词再搜一次。
+- **360 的跳转链接会被还原**：它的结果链接是 `www.so.com/link?m=...` 的 JS 跳转页（约 300 字节），
+  `resolve_so360_url()` 顺手把里面的真实地址抠出来（`sina.cn/...`、`bilibili.com/video/...`），
+  否则模型只能把一条 500 多字符的跳转链贴给用户。还原失败就退回原链接，不影响主流程。
+
 - `plugins/web_fetch.py`：httpx 抓页（跟随跳转、超时、可选代理）→ bs4 去掉
   `script/style/nav/footer/...` → 抽取标题 + 正文 → 按 `max_chars` 截断（附原始长度提示）。
   非 `http(s)` 协议、二进制 content-type 直接报可读错误。
-- `plugins/__init__.py`：`PLUGIN_CATALOG` 里登记两个类；`presets.py` 里加 `web` / `research`。
+- `plugins/__init__.py`：`PLUGIN_CATALOG` 里登记三个类（`web_search` / `web_fetch` / `web_images`）；
+  `presets.py` 里加 `web` / `research` / `media`。
 
 设计要点：
 
 - 两个插件都遵守「工具失败不炸 agent」：异常被 `ToolRegistry` 包装成错误文本回灌给模型，
   模型可以换个关键词或换个 URL 重试（这比整轮崩掉更实用）。
 - `search()` / `fetch_page()` 都接受外部传入的 `httpx.Client`，所以测试可以注入
-  `httpx.MockTransport`，**62 个用例全程不联网**。
+  `httpx.MockTransport`，**118 个用例全程不联网**。
 - 搜索关键词通过 `params` 交给 httpx 编码：中文、空格、`&` 都不会把 URL 里的查询拆坏
   （早期版本直接拼 `?q={q}`，带空格的句子会被后端截断成第一个词）。
 - 代理：`DSH_MIN_PROXY`（或 preset 里的 `proxy` 配置）透传给 httpx。
 
+## 网络热梗：为什么「牛来喊妈妈」这类问题以前答不上来
+
+演示时被问过一串梗 —— 牛来为啥急得喊妈妈、咕咕嘎嘎是哪个角色、梁文锋的网络形象、
+巴黎世家西游记、猫 meme 版小跳蛙、终末地火系干员、赵丽颖和红果的纠纷 —— 上一版基本答不出来。
+复盘下来不是"模型不懂"，而是三处断链：
+
+1. **压根没去查**：离线模型只有「搜索 / 最新 / 新闻」几个词才触发 `web_search`，
+   疑问句一律落到「我不清楚」那一支；
+2. **查了也没查对**：整句丢给搜索引擎，长句被切词，梗名被稀释；
+3. **不知道梗是什么**：即使搜回一堆标题，也没有「这是什么梗 / 出自哪里」的先验。
+
+对应补了三层，全部是数据 + 纯函数，**core 的 agent 循环一行没改**：
+
+| 层 | 位置 | 解决什么 |
+| --- | --- | --- |
+| 梗知识表 | `core/knowledge/memes.py` | 一条 `Meme(pattern, summary, origin, search, image)`：它是什么、出自哪、该补哪些检索词、要图时用什么词 |
+| 查询清洗 | `core/text/query_text.py` | `clean_query` 去口语壳子并保住 `v4.1` 这类版本号；`polish_query` 只对"整句"生效，关键词原样放过 |
+| 路由与提示词 | `core/llm/offline.py`、`core/system_prompt/` | 疑问句 / 事实核查 / 命中梗表都去查；真实模型被要求「先解释梗、再给检索到的细节」 |
+
+加新梗不用改代码，往 `MEMES` 里加一行即可（`tests/test_meme_knowledge.py` 会检查字段齐全）。
+实测几例（都以 `www.so.com` 检索结果为准）：
+
+| 问题 | 实际检索词 | 首条结果 |
+| --- | --- | --- |
+| 牛来是啥原因急得喊妈妈？ | `牛来 急得喊妈妈 梗 电影 出处` | 电影《牛来》因一句「妈妈」被翻出来玩梗（新浪新闻） |
+| 咕咕嘎嘎是那个角色？ | `咕咕嘎嘎 什么梗 出处` | 咕咕嘎嘎是什么梗？小企鹅管理员的由来 |
+| 梁文锋网络形象 | `梁文锋网络形象 图片 肌肉猛男 二创` | DeepSeek 的老板居然不长左边这样（跨国乌龙） |
+| 巴黎世家西游记 | `巴黎世家 西游记 时尚 大片 出处` | 当金角银角戴上墨镜，这场巴黎世家西游记太有味道了 |
+
+要图时梗表会给 `image` 词：`梁文锋 → 梁文锋 肌肉猛男 二创`、`牛来 → 牛来 喊妈妈 表情包`。
+
+再补两处「不那么依赖模型自觉」的兜底，真实模型和离线模型都受益：
+
+- **工具层补检索词**（`core/text/expand_query`）：`web_search` 在发请求前统一过一遍 ——
+  命中梗表就把表里的 `search` 词补上，句子在问梗（含「梗 / 出处」）但词里只有梗名就补「出处」。
+  所以模型哪怕只写 `咕咕嘎嘎` 三个字，实际发出去的也是 `咕咕嘎嘎 什么梗 出处`；
+  梗表里没有的新梗也能按「梗 + 出处」搜。已经是干净关键词（`qwen3 1.7B gsm8k`）则原样不动。
+- **结果不对就重搜一次**：`web_search` 在结果不相关时会带一行 `注意: …重合度只有 X%`；
+  离线模型看到这行会换用 `Meme.search` 再搜一次（最多一次，防止死循环），
+  真实模型则由提示词第 8 条要求「换更具体的关键词再搜一次，仍不对就如实说没查到」。
+- **摘要先给结论**：离线模式不再把工具输出整段倒出来，而是按「标题 + 摘要」的词元重合率挑最贴近的一条，
+  并把「XX 短视频大全」这类照抄检索词的聚合页整类跳过（`_NOISY_TITLE` / `_NOISY_HOST`）。
+
+## 图片 / GIF 检索：web_images + page_images
+
+上一版只会"搜网页 + 抓正文"，所以课程群里那种「GTA6 上 dlss5 效果图链接」「奶娃闪身步 gif
+图片链接」「给一个具体场景图片感受一下」全都答不出来 —— 正文里没有图。这一版补上了：
+
+| 工具 | 干什么 | 关键参数 |
+| --- | --- | --- |
+| `web_images` | 按关键词找图，返回可直接打开的原图链接 | `query`（人情话即可）、`limit`、`want`(gif/photo/any)、`download_dir` |
+| `page_images` | 从指定网页里抽所有图片地址（og:image / 懒加载 / 背景图） | `url`、`limit`、`download_dir` |
+| `web_fetch` | 抓正文；`include_images=true` 时顺带附页面图片 | `url`、`max_chars`、`include_images` |
+
+「不够智能」这件事主要不在"能不能联网"，而在**把口语问题变成能被图片搜索引擎吃下的关键词**，
+所以单独拆了 `plugins/query_plan.py`：
+
+1. **去壳子**：删「给我链接 / 给一个具体场景图片链接 / 这个说法的 / 是不是 / 是如何 / 当中」这类口语壳子和标点，
+   但 `v4.1` 这种版本号内部的 `.` 要保住（否则被拆成 `v4 1`，搜出来全是无关结果）。
+2. **识意图**：`gif / 动图 / 表情包 / 闪图` → gif，`图 / 照片 / 截图 / 壁纸 / 效果图 / 海报 / 场景图` → image，
+   `视频 / 原版` → video，其余按 fact。意图词**不进关键词**（实测百度对`奶娃闪身步 gif`只回 1 条，
+   对`奶娃闪身步`回 30 条），而是拿去决定排序偏好。
+3. **梗词补充词**：`闪身步 → 表情包`、`dlss → DLSS 效果图`、`大结果 → 梗 出处`、`冰红茶 → 梗`、
+   `喝大水练薄肌睡大觉 → 原视频`… 主干里已经有的词不重复追加。
+4. **多检索式**：主干 + 意图后缀（`xx 动图`、`xxgif`、`xx 梗图`），gif 场景下 `xxgif`（不加空格）
+   实测 8/8 全是动图，带空格反而只回 1 条。
+
+检索与排序：
+
+- 三个免 key 后端合并去重：**百度图片**（`acjson`，带 `is_gif` 标记）→ **360 图片**（`image.so.com/j`）→ **Bing 图片**
+  （`a.iusc` 的 `m` JSON）。任一后端报错不影响其它，失败原因会附在结果末尾回灌给模型。
+  实测这台机器上 cn.bing 的中文图片结果相关性很差（回"吊车出租""4K 壁纸"），所以排最后，
+  并且**相关度为负的结果直接丢弃**。
+- 百度 `acjson` 的坑：`objURL` 是 `ippr_...` 密文，开出来是错的；真正的原图在 `replaceUrl[0].ObjURL`，
+  取不到才退回 `middleURL` 代理图。
+- 打分 = 2×词元重合度 + 意图加成（要 gif 则 gif +0.4 / 静图 −0.3）+ 尺寸（≥640×480 加分，<120px 扣分）
+  − 模板站噪声（模板/课件/图库/招聘…）；要 gif 时只要捞到动图就只给动图。
+- 输出是**结构化纯文本**（原图 / 来源页 / 尺寸 / 是否 GIF / 相关度 / 本地路径），链接可直接抄给用户；
+  给了 `download_dir` 就顺手下载（`01.gif`、`02.jpg`…，单张上限 8 MB，失败只记一条原因）。
+  相对路径按**当前工作目录**解析，所以 `media` 预设的 `downloads/images` 落在启动目录下（已进 `.gitignore`）。
+
+`media` 预设就是为这类问题准备的：一次取 12 张、默认下载到 `downloads/images`：
+
+```bash
+dsh-mini chat -p media
+dsh-mini call web_images '{"query":"GTA6 上 dlss5 效果图链接","limit":5}' -p media
+```
+
 ## 测试
 
 ```bash
-python -m pytest -q     # 62 passed
+python -m pytest -q     # 118 passed
 ```
 
 覆盖点：插件装载 / 依赖检查 / 幂等 / 逆序卸载、工具注册与异常包装、agent 循环与事件、
-会话配对与修剪、预设装配、搜索解析与多后端降级、正文抽取与截断、fetch 的错误分支。
+会话配对与修剪、预设装配、搜索解析与多后端降级（含 360 广告位过滤与整句清洗）、
+正文抽取与截断、fetch 的错误分支、梗知识表（命中 / 大小写 / 字段完整性）与离线模型路由、
+图片三后端解析（含百度密文 objURL 回退）、检索式改写（去壳子 / 意图词 / 版本号保护 /
+后缀去重）、相关度重排与 gif 过滤、页面抽图（懒加载 / srcset / 背景图）、下载与超限跳过、
+CLI 参数来源（标准输入 GBK 兜底 / `@文件`）。
 
 ## 已知限制
 
 - `web_search` 依赖搜索引擎的 HTML 结构，对方改版会导致解析失效（已做多后端兜底）；
   国内网络访问 DuckDuckGo 不稳时，配 `DSH_MIN_PROXY` 或只用 Bing 后端。
 - `web_fetch` 不做 JS 渲染，也不解析 PDF / 图片。
+- `web_images` 靠关键词检索，不是以图搜图；抖音 / 小红书这类带签名时效的图链会过期，
+  想长期保存就传 `download_dir` 落盘。cn.bing 的中文图片结果相关性差，只作兜底。
 - 参考实现里的 `attachment`（附件）、`interaction`（富交互）、`typer`（类型化 RPC）
   属于本项目范围外，未实现。
 - 离线模型 `OfflineModel` 是规则模拟，只用于演示链路，不做语义理解。

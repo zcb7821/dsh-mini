@@ -1,11 +1,14 @@
 """命令行入口（typer）。
 
     dsh-mini chat     --preset web        # 进入命令行聊天
+    dsh-mini chat     --preset media      # 找梗图 / GIF 专用预设
     dsh-mini chat     --offline           # 无 API Key 时演示工具链路
     dsh-mini presets                      # 列出预设
     dsh-mini plugins                      # 列出插件目录
     dsh-mini tools    --preset web        # 列出某预设下的工具
     dsh-mini call web_search '{"query": "deepseek harness"}'   # 直接调工具调试
+    dsh-mini call web_images '{"query": "奶娃闪身步gif图片链接"}'
+    dsh-mini call web_images "@args.json" -p media              # 参数从 UTF-8 文件读（Windows 最稳）
 """
 
 from __future__ import annotations
@@ -56,6 +59,26 @@ def build_model(model: Optional[str], offline: bool):
     return DeepSeekModel(model=model)
 
 
+def _read_stdin_text() -> str:
+    """读标准输入，并按常见编码兜底解码。
+
+    Windows 上 ``'{"query": "中文"}' | python -m dsh_mini call ... -`` 走的是
+    控制台代码页（简体中文系统为 GBK/936），不是 UTF-8；直接 ``sys.stdin.read()``
+    会抛 ``UnicodeDecodeError`` 或者读出乱码。所以先拿原始字节，再逐个编码试。
+    """
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is None:  # 被替换成纯文本流（测试 / 某些嵌入场景）
+        return sys.stdin.read()
+    raw = buffer.read()
+    for encoding in ("utf-8-sig", "gbk", "utf-16"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+
 def main() -> None:
     """console_scripts 入口：先修好 Windows 控制台编码，避免中文乱码。"""
     for stream in (sys.stdout, sys.stderr):
@@ -68,7 +91,7 @@ def main() -> None:
 
 @app.command("chat")
 def chat(
-    preset: str = typer.Option("web", "--preset", "-p", help="插件预设：minimal / web / research"),
+    preset: str = typer.Option("web", "--preset", "-p", help="插件预设：minimal / web / research / media"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="模型名，默认读 DSH_MIN_MODEL 或 deepseek-chat"),
     offline: bool = typer.Option(False, "--offline", help="使用离线演示模型（无需 API Key）"),
     max_steps: int = typer.Option(6, "--max-steps", help="单轮最大工具调用步数"),
@@ -170,14 +193,23 @@ def call_command(
     tool: str = typer.Argument(..., help="工具名，例如 web_search"),
     arguments: str = typer.Argument(
         "{}",
-        help='JSON 参数；写 - 表示从标准输入读取（Windows PowerShell 下引号容易被吞，推荐）',
+        help=(
+            "JSON 参数；写 - 表示从标准输入读取，@文件 表示从 UTF-8 JSON 文件读取"
+            "（Windows 下中文关键词推荐用这两种，直接写在命令行里引号容易被吞）"
+        ),
     ),
     preset: str = typer.Option("web", "--preset", "-p"),
 ) -> None:
     """不经过模型，直接调用某个工具（联调 / 演示用）。"""
     _load_env()
     if arguments == "-":
-        arguments = sys.stdin.read()
+        arguments = _read_stdin_text()
+    elif arguments.startswith("@"):
+        path = Path(arguments[1:]).expanduser()
+        if not path.is_file():
+            console.print(f"[red]参数文件不存在：{path}[/red]")
+            raise typer.Exit(code=1)
+        arguments = path.read_text(encoding="utf-8-sig")
     try:
         runtime, _ = build_runtime(preset)
     except (PluginError, ValueError) as exc:

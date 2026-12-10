@@ -5,8 +5,9 @@ dsh 的 preset 本质就是「插件清单 + 每个插件的配置」，用来�
 
 =================  ==================================================
 minimal            最小 core：会话 + 内置工具
-web                追加 web_search / web_fetch
+web                追加 web_search / web_fetch / web_images
 research           在 web 基础上加大抓取长度与搜索条数
+media              梗图 / 表情包 / GIF 场景：图片条数多、默认开下载
 =================  ==================================================
 
 新增能力时只要写一个 Plugin 类并在这里登记，无需改动 Runtime / Agent。
@@ -48,25 +49,40 @@ MINIMAL = Preset(
 
 WEB = Preset(
     name="web",
-    description="在 minimal 上追加联网能力：web_search / web_fetch",
-    plugins=("session", "builtin_tools", "web_search", "web_fetch"),
+    description="在 minimal 上追加联网能力：web_search / web_fetch / web_images",
+    plugins=("session", "builtin_tools", "web_search", "web_fetch", "web_images"),
     config={
         "web_search": {"timeout": 20, "limit": 5},
         "web_fetch": {"timeout": 25, "max_chars": 6000},
+        "web_images": {"timeout": 20, "limit": 6},
     },
 )
 
 RESEARCH = Preset(
     name="research",
-    description="调研模式：搜索条数更多、抓取正文更长",
-    plugins=("session", "builtin_tools", "web_search", "web_fetch"),
+    description="调研模式：搜索条数更多、抓取正文更长、图片一次取 8 张",
+    plugins=("session", "builtin_tools", "web_search", "web_fetch", "web_images"),
     config={
         "web_search": {"timeout": 30, "limit": 8},
         "web_fetch": {"timeout": 30, "max_chars": 12000},
+        "web_images": {"timeout": 30, "limit": 8},
     },
 )
 
-PRESETS: dict[str, Preset] = {preset.name: preset for preset in (MINIMAL, WEB, RESEARCH)}
+MEDIA = Preset(
+    name="media",
+    description="梗图 / 表情包 / GIF 场景：一次取 12 张图，并默认下载到 ./downloads/images",
+    plugins=("session", "builtin_tools", "web_search", "web_images"),
+    config={
+        "web_search": {"timeout": 20, "limit": 5},
+        "web_images": {"timeout": 25, "limit": 12, "download_dir": "downloads/images"},
+    },
+)
+
+PRESETS: dict[str, Preset] = {
+    preset.name: preset for preset in (MINIMAL, WEB, RESEARCH, MEDIA)
+}
+
 
 
 def get_preset(name: str) -> Preset:

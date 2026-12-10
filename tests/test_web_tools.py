@@ -8,7 +8,13 @@ import pytest
 from dsh_mini.core.plugin import Runtime
 from dsh_mini.plugins import PLUGIN_CATALOG
 from dsh_mini.plugins.web_fetch import extract_text, fetch_page
-from dsh_mini.plugins.web_search import parse_bing, parse_ddg_html, search
+from dsh_mini.plugins.web_search import (
+    parse_bing,
+    parse_ddg_html,
+    parse_so360,
+    resolve_so360_url,
+    search,
+)
 from dsh_mini.presets import get_preset
 
 DDG_HTML = """
@@ -30,6 +36,24 @@ BING_HTML = """
   <li class="b_algo"><h2><a href="https://example.org/c">Bing 结果</a></h2>
     <div class="b_caption"><p>Bing 摘要</p></div></li>
 </ol></body></html>
+"""
+
+# 360 的广告位也带 res-list，只有 data-result-type 能区分
+SO360_HTML = """
+<html><body><ul class="result">
+  <li class="res-list" data-result-type="ad">
+    <h3 class="res-title"><a href="https://ad.example.com/promo">推广位</a></h3>
+    <p class="res-desc">这是广告，不该出现在结果里</p>
+  </li>
+  <li class="res-list">
+    <h3 class="res-title"><a href="https://example.com/360-a">牛来喊妈妈是什么梗</a></h3>
+    <p class="res-desc">电影《牛来》片段走红后形成热梗</p>
+  </li>
+  <li class="res-list">
+    <h3><a href="https://example.com/360-b">360 第二条</a></h3>
+    <p class="res-desc">第二条摘要</p>
+  </li>
+</ul></body></html>
 """
 
 PAGE_HTML = """
@@ -61,24 +85,37 @@ def test_parse_bing_extracts_title_url_snippet():
     assert hits[0].snippet == "Bing 摘要"
 
 
+def test_parse_so360_skips_ads_and_extracts_fields():
+    hits = parse_so360(SO360_HTML)
+
+    assert [hit.url for hit in hits] == ["https://example.com/360-a", "https://example.com/360-b"]
+    assert hits[0].title == "牛来喊妈妈是什么梗"
+    assert "热梗" in hits[0].snippet
+    assert all("广告" not in hit.snippet for hit in hits)  # 广告位被过滤
+
+
+def test_parse_so360_respects_limit():
+    assert len(parse_so360(SO360_HTML, limit=1)) == 1
+
+
 # ---------------------------------------------------------------------- search
-def test_search_uses_first_backend_that_returns_hits():
+def test_search_prefers_so360_and_stops_on_success():
     hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         hosts.append(request.url.host)
-        if "bing.com" in request.url.host:
-            return httpx.Response(200, text=BING_HTML)
-        return httpx.Response(200, text=DDG_HTML)
+        if request.url.host == "www.so.com":
+            return httpx.Response(200, text=SO360_HTML)
+        return httpx.Response(200, text=BING_HTML)
 
-    result = search(make_client(handler), "dsh agent")
+    result = search(make_client(handler), "牛来 喊妈妈 梗")
 
-    assert "搜索后端: bing" in result
-    assert "https://example.org/c" in result
-    assert hosts == ["cn.bing.com"]  # 第一个后端成功就不再打后面的
+    assert "搜索后端: so360" in result
+    assert "https://example.com/360-a" in result
+    assert hosts == ["www.so.com"]  # 360 成功就不再打 Bing / DDG
 
 
-def test_search_falls_back_to_bing_when_ddg_returns_nothing():
+def test_search_falls_back_to_bing_when_so360_has_no_hits():
     def handler(request: httpx.Request) -> httpx.Response:
         if "bing.com" in request.url.host:
             return httpx.Response(200, text=BING_HTML)
@@ -126,9 +163,127 @@ def test_search_uses_tavily_when_api_key_given():
     assert "https://t.example" in result
 
 
+def test_search_uses_serper_when_api_key_given():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "google.serper.dev"
+        assert request.headers["X-API-KEY"] == "sp-test"
+        return httpx.Response(
+            200,
+            json={"organic": [{"title": "S", "link": "https://s.example", "snippet": "SN"}]},
+        )
+
+    result = search(make_client(handler), "dsh", limit=1, serper_key="sp-test")
+
+    assert "搜索后端: serper" in result
+    assert "https://s.example" in result
+
+
+def test_search_cleans_sentence_like_query_before_sending():
+    """整句问题在工具侧就要收敛成关键词（中文搜索引擎对长句切词很差）。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params["q"])
+        return httpx.Response(200, text=SO360_HTML)
+
+    search(make_client(handler), "牛来是啥原因急得喊妈妈？")
+
+    assert seen[0].startswith("牛来 急得喊妈妈")  # 壳子被去掉
+    assert "梗" in seen[0] and "出处" in seen[0]  # 梗的上下文词被补上
+
+
+def test_search_keeps_keyword_query_untouched():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params["q"])
+        return httpx.Response(200, text=SO360_HTML)
+
+    search(make_client(handler), "qwen3 1.7B gsm8k")
+
+    assert seen[0] == "qwen3 1.7B gsm8k"
+
+
 def test_search_rejects_empty_query():
     with pytest.raises(ValueError, match="query 不能为空"):
         search(make_client(lambda request: httpx.Response(200, text=DDG_HTML)), "   ")
+
+
+# 答非所问的后端要往后排：cn.bing 会把「终末地 火系干员」解析成「终」的百科词条
+OFF_TOPIC_HTML = """
+<html><body><ul class="result">
+  <li class="res-list">
+    <h3 class="res-title"><a href="https://dict.example.com/zhong">终（汉语文字）_百度百科</a></h3>
+    <p class="res-desc">终，读音 zhōng，意为最后、结束。</p>
+  </li>
+</ul></body></html>
+"""
+
+
+def test_search_skips_backend_whose_results_are_off_topic():
+    """360 有结果但完全不相关时，要继续问 Bing，而不是把词条丢给模型。"""
+    bing_meme = """
+    <html><body><ol>
+      <li class="b_algo"><h2><a href="https://example.org/meme">牛来喊妈妈是什么梗</a></h2>
+        <div class="b_caption"><p>电影《牛来》片段走红后形成热梗</p></div></li>
+    </ol></body></html>
+    """
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "www.so.com":
+            return httpx.Response(200, text=OFF_TOPIC_HTML)
+        return httpx.Response(200, text=bing_meme)
+
+    result = search(make_client(handler), "牛来 喊妈妈 梗")
+
+    assert hosts == ["www.so.com", "cn.bing.com"]
+    assert "搜索后端: bing" in result
+    assert "牛来喊妈妈是什么梗" in result
+
+
+def test_search_flags_results_that_do_not_match_query():
+    """所有后端都不相关时，返回结果但明确提示模型换个关键词。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=OFF_TOPIC_HTML)
+
+    result = search(make_client(handler), "牛来 喊妈妈 梗")
+
+    assert "注意:" in result
+    assert "重合度" in result
+
+
+def test_search_resolves_so360_redirect_links():
+    """360 的 /link?m=... 是 JS 跳转页，要还原成真实地址再交给模型。"""
+    redirect_html = (
+        '<html><head><script>window.location.replace('
+        '"https://sina.cn/news/detail/5336822768206552.html")</script></head></html>'
+    )
+    wrapped = SO360_HTML.replace(
+        "https://example.com/360-a", "https://www.so.com/link?m=abcdef"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "so.com/link" in str(request.url):
+            return httpx.Response(200, text=redirect_html)
+        return httpx.Response(200, text=wrapped)
+
+    result = search(make_client(handler), "牛来 喊妈妈 梗")
+
+    assert "https://sina.cn/news/detail/5336822768206552.html" in result
+    assert "so.com/link" not in result
+
+
+def test_resolve_so360_url_keeps_original_on_failure():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("网络不可用", request=request)
+
+    url = "https://www.so.com/link?m=abcdef"
+
+    assert resolve_so360_url(make_client(handler), url) == url
+    assert resolve_so360_url(make_client(handler), "https://example.com/a") == "https://example.com/a"
 
 
 # ----------------------------------------------------------------------- fetch
@@ -187,4 +342,6 @@ def test_research_preset_tunes_fetch_and_search_config():
 
     assert research.config_for("web_fetch")["max_chars"] == 12000
     assert research.config_for("web_search")["limit"] == 8
-    assert {"session", "builtin_tools", "web_search", "web_fetch"} == set(research.plugins)
+    assert {"session", "builtin_tools", "web_search", "web_fetch", "web_images"} == set(
+        research.plugins
+    )
