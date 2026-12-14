@@ -1,0 +1,79 @@
+"""网络环境继承：代理与临时 CA。
+
+评测平台（harness-bench）的预检要求「HTTP 客户端及子进程继承带认证的
+``HTTP_PROXY`` / ``HTTPS_PROXY`` 和临时 CA 配置，并且只通过代理完成一次平台
+模型调用」——代理拦不到流量就直接判失败，因为「代理无法检查未经过它的直连」。
+
+本项目所有 HTTP 都走 :mod:`httpx`，它默认 ``trust_env=True``，会自动读：
+
+- 代理：``HTTP_PROXY`` / ``HTTPS_PROXY`` / ``ALL_PROXY``，
+  支持 ``http://user:pass@host:port`` 这种带认证的写法；
+- CA：``SSL_CERT_FILE`` / ``SSL_CERT_DIR``。
+
+但业界还流行 ``REQUESTS_CA_BUNDLE``、``CURL_CA_BUNDLE``、``NODE_EXTRA_CA_CERTS``
+三种写法，httpx 一个都不认。平台万一只设了这些，TLS 会直接握手失败（
+``CERTIFICATE_VERIFY_FAILED``），所以这里把它们归一成 ``SSL_CERT_FILE``。
+
+刻意不做的事：
+
+- 不覆盖已有的 ``SSL_CERT_FILE``：平台自己设的就是准；
+- 不碰 ``NO_PROXY``：绕不绕本机交给平台决定；
+- 日志里不打印代理地址的账号密码。
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Mapping, MutableMapping, Optional
+from urllib.parse import urlsplit
+
+__all__ = ["CA_ENV_ALIASES", "PROXY_ENV_NAMES", "inherit_tls_env", "proxy_in_use"]
+
+#: httpx 不认、但别的工具链常用的 CA 变量（按优先级）
+CA_ENV_ALIASES = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
+
+#: httpx 认的代理变量（大写优先，与 requests 的习惯一致）
+PROXY_ENV_NAMES = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+
+
+def inherit_tls_env(env: Optional[MutableMapping[str, str]] = None) -> Optional[str]:
+    """把别的 CA 变量归一成 ``SSL_CERT_FILE``，返回最终生效的证书路径。
+
+    平台已经设了 ``SSL_CERT_FILE`` 就原样返回；否则按 :data:`CA_ENV_ALIASES`
+    找第一个**真实存在**的文件并写回环境变量（httpx 建客户端时才会读到）。
+    找不到就返回 ``None``，保持 httpx 默认的 certifi 行为。
+    """
+    environ: MutableMapping[str, str] = os.environ if env is None else env
+    current = (environ.get("SSL_CERT_FILE") or "").strip()
+    if current:
+        return current
+    for name in CA_ENV_ALIASES:
+        value = (environ.get(name) or "").strip()
+        if not value or not Path(value).is_file():
+            continue
+        environ["SSL_CERT_FILE"] = value
+        return value
+    return None
+
+
+def proxy_in_use(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """当前生效的代理地址，凭据打码——只给日志和自测用。"""
+    environ: Mapping[str, str] = os.environ if env is None else env
+    for name in PROXY_ENV_NAMES:
+        value = (environ.get(name) or "").strip()
+        if not value:
+            continue
+        parts = urlsplit(value if "://" in value else f"http://{value}")
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+        secret = "***@" if (parts.username or parts.password) else ""
+        return f"{parts.scheme}://{secret}{host}{port}"
+    return None

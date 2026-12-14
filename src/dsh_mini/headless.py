@@ -52,6 +52,7 @@ from rich.console import Console
 from .core.agent import Agent
 from .core.attachments import prepare_question
 from .core.llm import DeepSeekModel, LLMError, OfflineModel
+from .core.net import inherit_tls_env, proxy_in_use
 from .core.plugin import PluginError, Runtime
 from .plugins import PLUGIN_CATALOG
 from .presets import get_preset
@@ -382,6 +383,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from .cli import _load_env, _read_stdin_text  # 复用 .env 加载与编码兜底
 
     _load_env()
+
+    # 平台把代理与临时 CA 都放在环境变量里，httpx 是建客户端时才读的；
+    # 这里先把 REQUESTS_CA_BUNDLE 这类写法归一成 SSL_CERT_FILE，否则 TLS 直接失败。
+    certificate = inherit_tls_env()
+    if options["trace"]:
+        detail = f"代理={proxy_in_use() or '直连'}"
+        if certificate:
+            detail += f" CA={certificate}"
+        err.print(f"[dim]{detail}[/dim]")
 
     question = str(options["question"]).strip()
     if not question:

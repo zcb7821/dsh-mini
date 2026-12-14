@@ -293,6 +293,37 @@ D:\dsh-mini-main\run-agent.exe --offline prompt "你好"
 
 正常应当看到 `<hb_result>…</hb_result>`、退出码 0，并且目录里多出一个 `trace.jsonl`。
 
+### 预检：代理与临时 CA 必须继承
+
+平台的「接入 Agent」预检会起一个**带认证的代理**，只放行一次平台模型调用，
+拦不到流量就直接判失败（原文：「代理无法检查未经过它的直连」）。所以要满足两条：
+
+1. 代理与 CA 走**环境变量**，不能写死在代码里；
+2. 客户端与子进程都得真的读这些变量。
+
+本项目全部 HTTP 都走 `httpx`（模型调用在 `core/llm/deepseek.py`，联网工具在
+`plugins/`），而 `httpx.Client()` 默认 `trust_env=True`，会自动读
+`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（支持 `http://user:pass@host:port`）
+和 `SSL_CERT_FILE` / `SSL_CERT_DIR`。仓库里没有一处 `trust_env=False`、
+也没有写死的 `verify=False` 或 `proxies=`，所以继承是默认行为。
+
+唯一要补的坑：`httpx` **不认** `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` /
+`NODE_EXTRA_CA_CERTS` 这三种常见写法。`core/net.py` 的 `inherit_tls_env()`
+会把它们归一成 `SSL_CERT_FILE`（平台已经设了 `SSL_CERT_FILE` 就原样尊重），
+`headless.main()` 在装配任何客户端之前调用它。加 `--trace` 时 stderr 会打印
+`代理=http://***@host:port CA=…`，凭据打码。
+
+自测（不需要连真平台，用本地假上游 + 真转发代理）：
+
+```bat
+REM 进程内：启动预检的完整断言（代理转发、Bearer、hb_result、trace、脱敏）
+python -m pytest tests/test_precheck_proxy.py -q
+```
+
+> **副作用要心里有数**：代理一开，`web_search` / `web_fetch` 也一起走代理。
+> 如果平台给的是只放行模型域名的白名单代理，检索会全部失败、答案质量掉下来 ——
+> 这时别当成「本地网络坏了」，先看代理是不是只放行了模型地址。
+
 ## 联网能力：web_search / web_fetch —— 纯插件接入，core 零改动
 
 新增能力只动了三处，全在插件层：
