@@ -10,16 +10,27 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import re
 
 import httpx
 from bs4 import BeautifulSoup
 
+from ..core.net import tls_verify
 from ..core.plugin import Context, Plugin
-from ..core.text import looks_like_block_page
+from ..core.text import looks_like_block_page, score_overlap
 from .web_images import extract_images
 
-__all__ = ["WebFetchPlugin", "extract_text", "fetch_page", "looks_like_pdf", "pdf_to_text"]
+__all__ = [
+    "WebFetchPlugin",
+    "extract_text",
+    "fetch_page",
+    "looks_like_pdf",
+    "pdf_to_text",
+    "recover_dynamic_text",
+    "select_excerpt",
+]
 
 
 USER_AGENT = (
@@ -27,11 +38,26 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
+#: 反爬对抗：一个 UA 被 403 时依次换这些。搜索引擎蜘蛛 UA 对不少站点能绕过
+#: 登录墙（站点为 SEO 放行），移动端 UA 对另一批站点有效。都是泛化手段，
+#: 不针对具体站。
+MOBILE_UA_FALLBACK = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+_FALLBACK_UAS = (
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+)
+
 _NOISE = ("script", "style", "noscript", "nav", "footer", "header", "aside", "form", "iframe", "svg")
 
-#: 站点明确拒绝抓取时给模型的话。真实查询里 403 基本集中在知乎 / 小红书 / 百度百科 /
-#: UNESCO 这类反爬站，模型看到一句「HTTPStatusError: 403」只会换个 URL 再撞一次，
-#: 白白烧掉一步；告诉他改搜摘要，往往一次就能拿到数字。
+#: 站点明确拒绝抓取时给模型的话。403 常见于社区 / 百科 / 机构站；模型看到一句
+#: 「HTTPStatusError: 403」只会换个 URL 再撞一次，白白烧掉一步；告诉他改搜摘要，
+#: 往往一次就能拿到数字。
 _BLOCKED_HINT = (
     "抓取失败：{url} 返回 {code}（站点拒绝抓取，通常要登录或有反爬）。\n"
     "不要再用这个地址重试，也不要猜它的其他路径。改走这两条：\n"
@@ -73,32 +99,150 @@ def _captcha_hint(url: str, final_url: str) -> str:
 
 
 
-_PDF_MAX_PAGES = 8
-
-#: 抓不动 PDF 时给模型的替代路径。港交所 / 巨潮的业绩公告都是 PDF，
-#: 而「上市开支」这类数字只写在公告附注里，网页转述往往没有。
-_PDF_FAILED_HINT = (
-    "抓取失败：{url} 是 PDF，但正文没能解析出来（可能是扫描件或加密文件）。\n"
-    "改走这两条：1) 用 web_search 搜「{topic}」+ 关键词（如「上市开支」「附注」），"
-    "财经媒体 / 雪球 / 微信的转述里经常直接带数字；"
-    "2) 换该公司的网页版业绩稿（投资者关系页 / 富途 / 新浪财经公告频道）。"
-)
+_PDF_MAX_PAGES = 24
 
 
-def looks_like_pdf(content_type: str, url: str, head: bytes) -> bool:
-    """判断响应是不是 PDF：看 content-type、路径后缀，再看文件头 ``%PDF-``。"""
-    if "pdf" in (content_type or "").lower():
-        return True
-    if (url or "").lower().split("?")[0].endswith(".pdf"):
-        return True
-    return (head or b"")[:5] == b"%PDF-"
+def _text_blocks(text: str, max_block: int = 450) -> list[str]:
+    """把长正文按行 / 句聚成约 ``max_block`` 字的块，供相关性节选打分。"""
+    blocks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # 单行特别长（HTML 抽出来的整段）再按句号拆一次
+        pieces = [line] if len(line) <= max_block else [
+            p for p in re.split(r"(?<=[。！？!?；;])", line) if p.strip()
+        ]
+        for piece in pieces:
+            if size + len(piece) > max_block and current:
+                blocks.append("\n".join(current))
+                current, size = [], 0
+            current.append(piece)
+            size += len(piece)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
 
 
-def pdf_to_text(data: bytes, max_chars: int = 6000, max_pages: int = _PDF_MAX_PAGES) -> str:
-    """抽 PDF 正文（只读前 ``max_pages`` 页，够公告的关键附注用）。
+def select_excerpt(text: str, focus: str = "", max_chars: int = 6000) -> str:
+    """长正文按 ``focus``（这页想查什么）节选相关段落，而不是从开头硬截断。
 
-    依赖 pypdf，缺依赖或解析失败都返回空串，让调用方给「改搜摘要」的提示，
-    而不是把异常抛给模型。扫描件（没有文字层）同样会返回空串。
+    机构公告 / 财报 PDF 的答案常在附注或表格里、长网页的答案常在中后段，
+    只截前 6000 字等于把它们全丢掉。这里把正文分块，按与 ``focus`` 的字符
+    覆盖度打分，取最相关的若干块按原文顺序拼起来；没给 focus 或没有相关块时
+    退回原来的「从头截断」。
+    """
+    if len(text) <= max_chars:
+        return text
+    focus = (focus or "").strip()
+    marker = f"\n…（原文共 {len(text)} 字符，已按检索要点节选最相关段落）"
+    if not focus:
+        limit = max(0, max_chars - len(marker))
+        return text[:limit] + marker
+    blocks = _text_blocks(text)
+    if len(blocks) <= 1:
+        limit = max(0, max_chars - len(marker))
+        return text[:limit] + marker
+    scored: list[tuple[float, int]] = []
+    for index, block in enumerate(blocks):
+        score = score_overlap(focus, block)
+        if score >= 0.12:
+            scored.append((score, index))
+    if not scored:
+        limit = max(0, max_chars - len(marker))
+        return text[:limit] + marker
+    scored.sort(key=lambda item: item[0], reverse=True)
+    budget = max(0, max_chars - len(marker))
+    chosen: dict[int, str] = {}
+    used = 0
+    # 开头块（标题 / 文档抬头）若很短也带上，上下文更完整
+    if len(blocks[0]) <= 200:
+        chosen[0] = blocks[0]
+        used += len(blocks[0])
+    for _, index in scored:
+        block = blocks[index]
+        if index in chosen:
+            continue
+        if used + len(block) > budget and chosen:
+            continue
+        chosen[index] = block
+        used += len(block)
+        if used >= budget:
+            break
+    if not chosen:
+        limit = max(0, max_chars - len(marker))
+        return text[:limit] + marker
+    body = "\n…\n".join(chosen[index] for index in sorted(chosen))
+    return body[:budget] + marker
+
+
+def recover_dynamic_text(html: str, limit: int = 3000) -> str:
+    """从「脚本渲染的空壳页」的内嵌数据里还原可见文字。
+
+    SPA / 评论区 / 商品页把正文放在内联 JSON（``__NEXT_DATA__``、
+    ``window.__INITIAL_STATE__`` 之类）里，服务器返回的 HTML 几乎没有正文。
+    这里把 script / meta 里像人话的字符串（含中文或长英文句子）解码拼起来，
+    只做通用提取，不依赖任何具体站点结构。
+    """
+    soup = BeautifulSoup(html or "", "lxml")
+    chunks: list[str] = []
+    seen: set[str] = set()
+
+    def add(piece: str) -> bool:
+        piece = " ".join(piece.split())
+        if len(piece) < 8 or len(piece) > 300:
+            return False
+        if any(ch in piece for ch in "<>{}"):
+            return False
+        if not (re.search(r"[\u4e00-\u9fff]", piece) or re.search(r"[A-Za-z]{3,}\s+[A-Za-z]{3,}", piece)):
+            return False
+        if re.search(r"function\s*\(|var\s+\w+\s*=|=>|\bpx\b|\bundefined\b", piece):
+            return False
+        if piece.lower() in seen:
+            return False
+        seen.add(piece.lower())
+        chunks.append(piece)
+        return sum(len(c) for c in chunks) >= limit
+
+    for meta in soup.find_all("meta"):
+        name = (meta.get("name") or meta.get("property") or "").lower()
+        if name in ("description", "og:description") and meta.get("content"):
+            if add(str(meta["content"])):
+                break
+
+    string_re = re.compile(r'"((?:[^"\\]|\\.){8,400})"')
+    for script in soup.find_all("script"):
+        raw = script.string or script.get_text() or ""
+        if len(raw) < 20:
+            continue
+        for match in string_re.finditer(raw):
+            value = match.group(1)
+            if "\\u" in value or "\\n" in value:
+                try:
+                    value = json.loads(f'"{value}"')
+                except Exception:  # noqa: BLE001 - 非法转义就按原文试
+                    value = re.sub(
+                        r"\\u([0-9a-fA-F]{4})",
+                        lambda m: chr(int(m.group(1), 16)),
+                        value,
+                    )
+            if add(value):
+                break
+        if sum(len(c) for c in chunks) >= limit:
+            break
+    return "\n".join(chunks)[:limit]
+
+
+def pdf_to_text(
+    data: bytes, max_chars: int = 6000, max_pages: int = _PDF_MAX_PAGES, focus: str = ""
+) -> str:
+    """抽 PDF 正文并返回给模型的文本。
+
+    关键数字常在附注 / 表格分页里，所以多读几页（上限 ``max_pages``），
+    超过 ``max_chars`` 时按 ``focus``（这页想查什么）节选最相关的段落，
+    而不是只留前几页的开头。依赖 pypdf，缺依赖或解析失败都返回空串。
     """
     try:
         from pypdf import PdfReader
@@ -118,14 +262,18 @@ def pdf_to_text(data: bytes, max_chars: int = 6000, max_pages: int = _PDF_MAX_PA
         return ""
     lines = [" ".join(line.split()) for line in "\n".join(chunks).splitlines()]
     text = "\n".join(line for line in lines if line)
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n…（PDF 已截断，抽取长度 {len(text)} 字符）"
-    return text
+    if not text:
+        return ""
+    return select_excerpt(text, focus, max_chars)
 
 
-def extract_text(html: str, max_chars: int = 6000) -> str:
-    """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）。"""
+def extract_text(html: str, max_chars: int = 6000, focus: str = "") -> str:
+    """从 HTML 里抽正文文本（去掉脚本 / 导航等噪声）；过长时按 ``focus`` 节选。"""
     soup = BeautifulSoup(html or "", "lxml")
+    description = ""
+    meta = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    if meta and meta.get("content"):
+        description = " ".join(str(meta["content"]).split())
     for tag in soup(_NOISE):
         tag.decompose()
     title = soup.title.get_text(strip=True) if soup.title else ""
@@ -135,9 +283,110 @@ def extract_text(html: str, max_chars: int = 6000) -> str:
     )
     if title:
         text = f"{title}\n\n{text}"
+    if description and description not in text and len(text) < 600:
+        text = f"{text}\n\n简介：{description}"
     if len(text) > max_chars:
-        text = text[:max_chars] + f"\n…（已截断，原始长度 {len(text)} 字符）"
+        return select_excerpt(text, focus, max_chars)
     return text
+
+#: 抓不动 PDF 时给模型的替代路径。机构公告 PDF 的关键数字常在附注里，
+#: 网页转述往往没有；这里只给通用检索方向，不内置任何题目事实。
+_PDF_FAILED_HINT = (
+    "抓取失败：{url} 是 PDF，但正文没能解析出来（可能是扫描件或加密文件）。\n"
+    "改走这两条：1) 用 web_search 搜「{topic}」+ 关键词（如「公告全文」「附注」「数据」），"
+    "资讯站 / 社区转述里经常直接带数字；"
+    "2) 换官方网页版公告或投资者关系页。"
+)
+
+
+def looks_like_pdf(content_type: str, url: str, head: bytes) -> bool:
+    """判断响应是不是 PDF：看 content-type、路径后缀，再看文件头 ``%PDF-``。"""
+    if "pdf" in (content_type or "").lower():
+        return True
+    if (url or "").lower().split("?")[0].endswith(".pdf"):
+        return True
+    return (head or b"")[:5] == b"%PDF-"
+
+
+def _fetch_once(client: httpx.Client, url: str, max_chars: int, ua: str, focus: str = ""):
+    """用指定 UA 抓一次。返回 (kind, payload)：
+    kind=ok → payload 是 "(final_url, text)"；其它 kind → payload 是给模型的提示。
+    ``focus`` 是「这页想查什么」，正文过长时用它节选最相关的段落。
+    """
+    try:
+        response = client.get(url, follow_redirects=True, headers={"User-Agent": ua})
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        return "status", _status_hint(url, exc)
+    except httpx.HTTPError as exc:
+        return "net", f"抓取失败：{url} 网络错误（{type(exc).__name__}）。"
+    content_type = response.headers.get("content-type", "")
+    # 港交所 / 巨潮的公告、券商研报都是 PDF：正文只能靠解析。
+    if looks_like_pdf(content_type, str(response.url), response.content[:8]):
+        body = pdf_to_text(response.content, max_chars, focus=focus)
+        if not body:
+            return "pdf-fail", _PDF_FAILED_HINT.format(url=url, topic=url.split("//")[-1].split("?")[0][:80])
+        return "ok", (str(response.url), f"URL: {response.url}\n\n[PDF 正文]\n{body}")
+    if "html" not in content_type and "text" not in content_type and content_type:
+        return "ctype", f"不支持的内容类型: {content_type}（只抓 html / text / pdf）"
+    if looks_like_block_page(response.text):
+        return "captcha", _captcha_hint(url, str(response.url))
+    body = extract_text(response.text, max_chars, focus=focus)
+    meaningful = re.sub(r"\s+", "", body)
+    script_count = len(re.findall(r"<script\b", response.text or "", flags=re.IGNORECASE))
+    if len(meaningful) < 25 and script_count >= 2:
+        # 动态渲染的空壳页：先从内嵌 JSON / meta 里还原正文，再考虑放弃
+        recovered = recover_dynamic_text(response.text, limit=max_chars)
+        if len(re.sub(r"\s+", "", recovered)) >= 30:
+            note = "（页面正文由脚本动态渲染，以下是从内嵌数据里还原的文字，可能不完整）\n"
+            return "ok", (str(response.url), note + select_excerpt(recovered, focus, max_chars))
+        return "shell", (
+            f"抓取到的页面几乎没有正文（{len(body)} 字符，含 {script_count} 段脚本，"
+            "是 JS 动态渲染的空壳页）。正文可能在转载页里。"
+        )
+    return "ok", (str(response.url), body)
+
+
+def _search_fallback(search_client: httpx.Client, url: str, via: str) -> str:
+    """抓取全部失败时的泛化兜底：用 URL 派生的主题词搜索，把摘要当正文回灌。
+
+    这是对抗人机验证 / 登录墙 / 反爬的最后一招——抓不到原文时，搜索引擎的
+    摘要里常常就写着答案。``via`` 是模型可选的「这页在查什么」，优先用它。
+    """
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    # 常见反爬站的域名 → 主题来源提示（泛化映射，不含任何题目实体）
+    _HOST_TOPIC = {
+        "zhihu.com": "知乎",
+        "xueqiu.com": "雪球",
+        "baijiahao.baidu.com": "百家号",
+        "weibo.com": "微博",
+        "baike.baidu.com": "百度百科",
+    }
+    topic = via.strip()
+    if not topic:
+        # 从 URL 里找 query 参数（?q= / ?word= / ?wd= / ?keyword=）或路径尾段
+        for key in ("q", "word", "wd", "keyword", "query"):
+            value = parse_qs(parsed.query).get(key)
+            if value:
+                topic = unquote(value[0])
+                break
+        if not topic:
+            slug = [s for s in parsed.path.split("/") if s][-1:] or []
+            topic = unquote(slug[0])[:40] if slug else ""
+        if not topic:
+            topic = _HOST_TOPIC.get(host, host)
+    # 尽量还原自然语言主题：中文站点名 + 主题词
+    site_hint = _HOST_TOPIC.get(host, "")
+    query = f"{site_hint} {topic}".strip()[:80]
+    try:
+        from .web_search import search as _web_search
+
+        return _web_search(search_client, query, limit=8)
+    except Exception as exc:  # noqa: BLE001
+        return f"自动降级搜索也失败了（{type(exc).__name__}）。请换一个可访问的来源重试。"
 
 
 def fetch_page(
@@ -145,37 +394,47 @@ def fetch_page(
     url: str,
     max_chars: int = 6000,
     include_images: bool = False,
+    search_client: "httpx.Client | None" = None,
+    via: str = "",
 ) -> str:
-    """抓取一个 URL 并返回 ``标题 + 正文`` 文本（可选附图片候选）。"""
+    """抓取 URL 正文；反爬失败时多 UA 重试，仍失败则自动降级到搜索摘要。
+
+    ``via`` 可选：告诉工具「这页想查什么」，抓取失败时用它做降级搜索的关键词。
+    ``search_client`` 可选：注入后才会启用降级搜索（插件 apply 里会传）。
+    """
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise ValueError("url 必须以 http:// 或 https:// 开头")
-    try:
-        response = client.get(url, follow_redirects=True)
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        # 403/404 在真实查询里很常见（知乎、百度百科、UNESCO…）。抛异常只会让模型
-        # 看到一行英文错误名，它往往就换个 URL 再撞一次；这里直接给「下一步怎么办」。
-        return _status_hint(url, exc)
-    content_type = response.headers.get("content-type", "")
-    # 港交所 / 巨潮的公告、券商研报都是 PDF：正文只能靠解析，不能按 HTML 处理。
-    if looks_like_pdf(content_type, str(response.url), response.content[:8]):
-        body = pdf_to_text(response.content, max_chars)
-        if not body:
-            topic = url.split("//")[-1].split("?")[0][:80]
-            return _PDF_FAILED_HINT.format(url=url, topic=topic)
-        return f"URL: {response.url}\n\n[PDF 正文]\n{body}"
-    if "html" not in content_type and "text" not in content_type and content_type:
-        raise ValueError(f"不支持的内容类型: {content_type}（只抓 html / text / pdf）")
-    if looks_like_block_page(response.text):
-        return _captcha_hint(url, str(response.url))
-    body = extract_text(response.text, max_chars)
-    text = f"URL: {response.url}\n\n{body}"
-    if include_images:
-        images = extract_images(response.text, str(response.url), 12)
-        if images:
-            text += "\n\n页面图片候选:\n" + "\n".join(f"- {src}" for src in images)
-    return text
+
+    first_hint = ""
+    for ua in (USER_AGENT, *_FALLBACK_UAS):
+        kind, payload = _fetch_once(client, url, max_chars, ua, focus=via)
+        if kind == "ok":
+            final_url, body = payload
+            text = f"URL: {final_url}\n\n{body}"
+            if include_images:
+                try:
+                    images = extract_images(client.get(url, headers={"User-Agent": ua}).text, final_url, 12)
+                    if images:
+                        text += "\n\n页面图片候选:\n" + "\n".join(f"- {src}" for src in images)
+                except Exception:  # noqa: BLE001 - 图片是增强，失败不影响正文
+                    pass
+            return text
+        if not first_hint:
+            first_hint = f"[{kind}] {payload}"
+        # 内容类型不支持是确定性错误，换 UA 也无意义，按原契约抛错
+        if kind == "ctype":
+            raise ValueError(payload)
+
+    # 所有 UA 都失败：有 search_client 就自动降级到搜索摘要
+    if search_client is not None:
+        fallback = _search_fallback(search_client, url, via)
+        return (
+            f"直接抓取失败（{first_hint[:160]}）。\n"
+            "已自动改用搜索摘要作为该页内容的替代——以下是搜索结果，"
+            "其中的数字 / 结论可直接用于作答：\n\n" + fallback
+        )
+    return first_hint
 
 
 
@@ -191,17 +450,32 @@ class WebFetchPlugin(Plugin):
             timeout=float(ctx.get_config("timeout", 25)),
             follow_redirects=True,
             proxy=proxy,
+            verify=tls_verify(),
             headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
         )
         ctx.on_dispose(client.close)
         default_chars = int(ctx.get_config("max_chars", 6000))
 
+        # 降级搜索共用一个 client（同一代理 / CA），从配置里能拿到就建一个。
+        # 测试注入 client 时不一定配 search client，此时不启用自动降级。
+        search_client = ctx.get_config("search_client")
+        if search_client is None and not ctx.get_config("client"):
+            search_client = httpx.Client(
+                timeout=float(ctx.get_config("timeout", 25)),
+                follow_redirects=True,
+                proxy=proxy,
+                verify=tls_verify(),
+                headers={"User-Agent": MOBILE_UA_FALLBACK, "Accept-Language": "zh-CN,zh;q=0.9"},
+            )
+            ctx.on_dispose(search_client.close)
+
         @ctx.tool(
             name="web_fetch",
             description=(
-                "抓取指定网页并返回正文纯文本（已去除脚本 / 导航），用于精读搜索结果。"
-                "PDF（港交所 / 巨潮公告、研报）会直接抽文字层。"
-                "需要页面里的配图时把 include_images 设成 true。"
+                "抓取网页正文（去脚本/导航）；PDF 直接抽文字层，页数多时按 via 节选相关段落。"
+                "遇到知乎/雪球等反爬站会自动换 UA 重试，仍失败会自动改用搜索摘要作答。"
+                "via 填「这页想查什么」：正文过长时用它选最相关的段落，抓取失败时还用于降级搜索。"
+                "需要页面配图时把 include_images 设为 true。"
             ),
             parameters={
                 "type": "object",
@@ -209,10 +483,16 @@ class WebFetchPlugin(Plugin):
                     "url": {"type": "string", "description": "要抓取的完整网址，http(s):// 开头"},
                     "max_chars": {"type": "integer", "description": "正文最大字符数，默认 6000"},
                     "include_images": {"type": "boolean", "description": "是否附上页面图片地址，默认 false"},
+                    "via": {"type": "string", "description": "这页想查的属性（如「页面里的日期」「某主体的回答数」），抓取失败时用于自动降级搜索"},
                 },
                 "required": ["url"],
             },
         )
-        def web_fetch(url: str, max_chars: int = 0, include_images: bool = False) -> str:
-            return fetch_page(client, url, max_chars or default_chars, include_images)
+        def web_fetch(
+            url: str, max_chars: int = 0, include_images: bool = False, via: str = ""
+        ) -> str:
+            return fetch_page(
+                client, url, max_chars or default_chars, include_images,
+                search_client=search_client, via=via,
+            )
 

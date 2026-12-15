@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -135,6 +136,11 @@ class ChatTUI:
     # ------------------------------------------------------------------- 主循环
     def _make_ask(self) -> Callable[[], str]:
         """交互终端用 prompt_toolkit（补全 + 历史），管道 / 无控制台时退化成 input()。"""
+        # Windows 独立控制台 / 某些终端下 prompt_toolkit 会抢走退格键（删除键）处理，
+        # 表现为按了没反应，个别键序列还会抛异常导致窗口闪退。
+        # DSH_SIMPLE_INPUT=1 时直接用系统原生 input()，退格键交给控制台，稳定可靠。
+        if os.environ.get("DSH_SIMPLE_INPUT", "").strip() == "1":
+            return lambda: input("你 > ")
         try:
             session: PromptSession[str] = PromptSession(
                 history=FileHistory(str(self._history_file)),
@@ -157,6 +163,14 @@ class ChatTUI:
             except EOFError:
                 self.console.print("\n再见。")
                 return
+            except Exception as exc:  # noqa: BLE001 - 脏终端下 prompt_toolkit 会抛各种异常
+                # 关键兜底：prompt_toolkit 在部分 Windows 控制台会抛异常导致进程闪退。
+                # 一旦发生，永久切到原生 input()（退格键正常），而不是让窗口崩掉。
+                self.console.print(
+                    f"[yellow]（输入组件异常 {type(exc).__name__}，已切换到兼容输入模式）[/yellow]"
+                )
+                ask = lambda: input("你 > ")
+                continue
 
             line = line.strip()
             if not line:

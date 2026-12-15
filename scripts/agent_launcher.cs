@@ -26,19 +26,23 @@ internal static class Program
             command.Append(' ').Append(Quote(arg));
         }
 
+        // Set environment variables on THIS process so the child inherits them.
+        // Do NOT touch ProcessStartInfo.EnvironmentVariables: on .NET Framework it
+        // eagerly loads all inherited vars and throws ArgumentException when two
+        // keys differ only by case (e.g. HTTPS_PROXY and https_proxy both present
+        // in the benchmark runner's environment) -- that crashed the launcher.
+        Environment.SetEnvironmentVariable("DSH_AGENT_CWD", Environment.CurrentDirectory);
+        Environment.SetEnvironmentVariable("PYTHONUTF8", "1");
+        Environment.SetEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+        string inherited = Environment.GetEnvironmentVariable("PYTHONPATH");
+        Environment.SetEnvironmentVariable("PYTHONPATH",
+            string.IsNullOrEmpty(inherited) ? srcDir : srcDir + Path.PathSeparator + inherited);
+
         ProcessStartInfo psi = new ProcessStartInfo();
         psi.FileName = python;
         psi.Arguments = command.ToString();
         psi.WorkingDirectory = dir;
-        psi.UseShellExecute = false;   // 关键：子进程直接继承 stdin/stdout/stderr
-        // 平台把工作目录设成这一题的临时目录：记住它，轨迹和附件都往那儿写
-        // （WorkingDirectory 被改成仓库根目录后，光靠 %CD% 就拿不回来了）
-        psi.EnvironmentVariables["DSH_AGENT_CWD"] = Environment.CurrentDirectory;
-        psi.EnvironmentVariables["PYTHONUTF8"] = "1";
-        psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-        string inherited = Environment.GetEnvironmentVariable("PYTHONPATH");
-        psi.EnvironmentVariables["PYTHONPATH"] =
-            string.IsNullOrEmpty(inherited) ? srcDir : srcDir + Path.PathSeparator + inherited;
+        psi.UseShellExecute = false;   // child inherits stdin/stdout/stderr directly
 
         try
         {

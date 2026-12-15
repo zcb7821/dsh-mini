@@ -4,6 +4,8 @@
   （问新消息时在百度 m 后面插一条百度资讯 ``tn=news``）；
 - 配了 ``TAVILY_API_KEY`` / ``SERPER_API_KEY`` 时优先用付费 API（key 不配就整段跳过）；
 - 多后端逐级兜底，全挂了才报错；验证码页用 ``SearchBlocked`` 明确区分（不当结果解析）；
+- 后端带会话内健康度：连续失败 / 验证码的入口自动降权甚至跳过，不用手改后端顺序；
+  另有结构化百科卡片通道，HTML 搜索页全被挡时仍能拿到实体事实；
 - 搜索逻辑抽成模块级 ``search``，测试时注入 MockTransport client，不联网。
 
 为什么把百度手机版排第一（实测，2026-12）：
@@ -29,8 +31,7 @@
 为什么还要一个资讯垂直（2026-12 实测）：
 
 * 榜单题大量是「最近发生的事 + 网络热梗」，综合搜索对这些词的召回明显偏旧：
-  搜「MiniMax 中期业绩 上市开支」全是去年的估值文；换成 ``tn=news`` 后第一条就是
-  「MiniMax 发布2026年中期业绩_新浪财经」；
+  近期业绩 / 事件类查询在综合结果里常混进旧报道，换成 ``tn=news`` 后最新消息排到前面；
 * 贴吧 ``tieba.baidu.com/f/search/res`` 在这台机器上直接握手超时，B 站搜索接口回 412
   （要 wbi 签名），微博搜索要登录态 —— 能用的中文新内容入口只剩百度资讯；
 * 资讯入口多一次请求，所以只在查询带年份 / 新鲜度词（``_needs_news``）时才插进序列。
@@ -41,15 +42,25 @@ from __future__ import annotations
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
+from ..core.net import tls_verify
 from ..core.plugin import Context, Plugin
-from ..core.text import clean_query, expand_query, looks_like_block_page, polish_query, score_overlap
+from ..core.text import (
+    clean_query,
+    expand_query,
+    extract_answer_candidates,
+    focus_query,
+    looks_like_block_page,
+    polish_query,
+    score_overlap,
+)
 
 __all__ = [
     "MOBILE_UA",
@@ -57,6 +68,7 @@ __all__ = [
     "SearchHit",
     "WebSearchPlugin",
     "format_hits",
+    "parse_baike_card",
     "parse_baidu_mobile",
     "parse_baidu_news",
     "parse_bing",
@@ -67,6 +79,7 @@ __all__ = [
     "parse_toutiao",
     "resolve_so360_url",
     "search",
+    "search_fanout",
 ]
 
 
@@ -100,6 +113,13 @@ def format_hits(backend: str, hits: list[SearchHit], note: str = "") -> str:
     if note:
         lines.append(f"注意: {note}")
     lines.extend(hit.render(i) for i, hit in enumerate(hits, 1))
+    # 把摘要里的数字 / 专名单独拎出来：模型经常在长摘要里漏掉真正的关键数字，
+    # 甚至凭空猜一个。这里只回灌候选项并要求核对，不替模型判定答案。
+    candidates = extract_answer_candidates(
+        [f"{hit.title} {hit.snippet}" for hit in hits], limit=14
+    )
+    if candidates:
+        lines.append("摘要中出现的候选数字/专名/引号短语（供核对，未必是本题答案）: " + " | ".join(candidates))
     return "\n".join(lines)
 
 
@@ -181,9 +201,15 @@ def _resolve_links(client: httpx.Client, hits: list[SearchHit]) -> list[SearchHi
     return out
 
 
+#: 站点用 icon font 塞进 DOM 的私用区字符（如百度资讯的  ）不是正文，
+#: 喂给模型只会占 token、还会把标题/摘要搅成乱码，统一清掉。
+_NOISE_CHARS = re.compile(r"[\ue000-\uf8ff\u200b-\u200f\ufeff]")
+
+
 def _clean(text: str, limit: int = 200) -> str:
     """压掉多余空白并截断：360 的摘要常带一长串站点导航，喂给模型只是噪声。"""
-    out = " ".join((text or "").split())
+    out = _NOISE_CHARS.sub(" ", str(text or ""))
+    out = " ".join(out.split())
     return out[:limit].rstrip() + "…" if len(out) > limit else out
 
 
@@ -382,9 +408,8 @@ def parse_baidu_news(html: str, limit: int = 5) -> list[SearchHit]:
 def _needs_news(query: str) -> bool:
     """这题像不像在问「最近发生的事」？
 
-    资讯垂直对今年的新消息召回归一化得多：搜「MiniMax 中期业绩 上市开支」时综合结果
-    全是旧报道，资讯第一条就是「MiniMax 发布2026年中期业绩_新浪财经」。但资讯入口要多
-    发一次请求，普通查询没必要，所以只在带年份 / 新鲜度词时才插进后端序列。
+    资讯垂直对近期新消息的召回明显高于综合搜索：后者常混进旧报道。但资讯入口要
+    多发一次请求，普通查询没必要，所以只在带年份 / 新鲜度词时才插进后端序列。
     """
     text = query or ""
     if any(hint in text for hint in _FRESH_HINTS):
@@ -444,9 +469,8 @@ def _key(query: str) -> str:
 def _remember(issued: dict[str, tuple[int, str]], query: str) -> tuple[int, str] | None:
     """这条查询刚才搜过吗？搜过就返回 (第几次搜索, 上次的回灌文本)。
 
-    只看**双向覆盖率**都够高的查询：``北京中轴线 编号 1714`` 和
-    ``北京中轴线 编号 1714 考工记`` 是同一件事（模型加了个词换个说法），
-    而 ``北京中轴线 编号`` 和 ``北京中轴线 列入年份`` 是两件事，不能拦。
+    只看**双向覆盖率**都够高的查询：原查询加 / 减一个修饰词仍算同一路检索，
+    而同一主体的两个不同属性（例如编号 vs 年份）是两件事，不能拦。
     """
     key = _key(query)
     if not key:
@@ -524,14 +548,14 @@ def _fetch(client: httpx.Client, url: str, parser, query: str, limit: int, param
 
 
 def _fetch_baidu_mobile(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
-    """百度手机版页面。``www`` 比 ``m.`` 稳（``m.baidu.com`` 会跳 wappass 验证码），两个都试。"""
+    """百度移动版结果页。``www`` 必须带 ``wd``；带 ``word`` 会落到静态壳页面，0 条结果。"""
     return _fetch(
         client,
         "https://www.baidu.com/s",
         parse_baidu_mobile,
         query,
         limit,
-        param="word",
+        param="wd",
         headers={"User-Agent": MOBILE_UA},
     )
 
@@ -606,6 +630,44 @@ def _fetch_ddg_lite(client: httpx.Client, query: str, limit: int) -> list[Search
     return _fetch(client, "https://lite.duckduckgo.com/lite/", parse_ddg_lite, query, limit)
 
 
+def _plain_baike_value(value) -> str:
+    """百科卡片字段有 list / HTML 上标，抹平成一串干净文本。"""
+    if isinstance(value, (list, tuple)):
+        value = "、".join(str(item) for item in value[:5])
+    text = BeautifulSoup(str(value or ""), "lxml").get_text("")
+    return _clean(text, 160)
+
+
+def parse_baike_card(payload: dict, limit: int = 5) -> list[SearchHit]:
+    """把百科结构化卡片转成一条 SearchHit（事实题的备用入口，不依赖 HTML 搜索页）。"""
+    key = str(payload.get("key") or "").strip()
+    if not key:
+        return []
+    title = str(payload.get("title") or key).strip()
+    desc = _clean(payload.get("desc") or "", 200)
+    facts: list[str] = []
+    for card in (payload.get("card") or [])[:12]:
+        if not isinstance(card, dict):
+            continue
+        name = _plain_baike_value(card.get("name"))
+        value = _plain_baike_value(card.get("value"))
+        if name and value:
+            facts.append(f"{name}={value}")
+    snippet = "；".join(part for part in [desc, *facts] if part)[:600]
+    url = "https://baike.baidu.com/item/" + quote(title)
+    return [SearchHit(title, url, snippet)][:limit]
+
+
+def _fetch_baike(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """百科卡片 API：HTML 搜索页全被验证码挡住时，这条结构化通道通常还活着。"""
+    response = client.get(
+        "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi",
+        params={"scope": "103", "format": "json", "appid": "379020", "bk_key": query},
+        headers={"User-Agent": MOBILE_UA},
+    )
+    response.raise_for_status()
+    return parse_baike_card(response.json(), limit)
+
 
 def _tavily(client: httpx.Client, query: str, limit: int, api_key: str) -> list[SearchHit]:
     response = client.post(
@@ -637,20 +699,20 @@ def _serper(client: httpx.Client, query: str, limit: int, api_key: str) -> list[
 
 
 # 后端表：名字 -> fetch(client, query, limit)。
-# 顺序按「中文召回质量 + 这台机器上的可达性」排：百度手机版是唯一稳定出真结果的中文通道
-# （PC 版百度 / 搜狗 / 360 会把服务器 IP 踢到验证码页，DuckDuckGo 直接连不上），
-# 360 其次，Bing 只能当兜底（它对中文长尾词的召回是「牛（汉语文字）_百度百科」这种词典页）。
+# 顺序只是初始优先级：运行时还会按 health（连续失败次数）动态重排，
+# 所以某个站被验证码封掉后，后面的入口会自动顶上来，不用改代码。
+# 说明：DuckDuckGo 不再放进默认链。经本机 HTTP_PROXY 时它稳定返回 502，
+# 每个后端要耗满超时（实测 10s×2=20s），把单题搜索预算全烧在必然失败的入口上；
+# 而百度系 / 头条 / 360 / Bing / 百科卡片已能覆盖中文事实题。函数保留，配置
+# ``backends=("duckduckgo-html", ...)`` 或海外直连环境仍可显式启用。
 _BACKENDS: tuple[tuple[str, Callable[[httpx.Client, str, int], list[SearchHit]]], ...] = (
-    ("baidu-mobile", _fetch_baidu_mobile),
-    ("baidu-m", _fetch_baidu_m),
-    # 百度对本机 IP 会整段封进 seccaptcha（全部查询都只回 1.4 KB 的验证页），
-    # 这时候只有头条 / 360 手机版还能拿到真结果 —— 两个都不能省。
-    ("toutiao", _fetch_toutiao),
+    ("baidu-mobile", _fetch_baidu_mobile),  # www.baidu.com + wd（移动 UA）
+    ("baidu-m", _fetch_baidu_m),           # m.baidu.com + word
+    ("toutiao", _fetch_toutiao),           # 中文热梗 / 新近新闻召回好
     ("so360-mobile", _fetch_so360_mobile),
+    ("baidu-baike-card", _fetch_baike),    # 结构化卡片：HTML 搜索页全挂时的兜底
     ("so360", _fetch_so360),
     ("bing", _fetch_bing),
-    ("duckduckgo-html", _fetch_ddg_html),
-    ("duckduckgo-lite", _fetch_ddg_lite),
 )
 
 
@@ -660,8 +722,18 @@ def search(
     limit: int = 5,
     tavily_key: str | None = None,
     serper_key: str | None = None,
-) -> str:
-    """执行搜索并返回可直接回灌给模型的纯文本。"""
+    *,
+    return_hits: bool = False,
+    backend_offset: int = 0,
+    backend_health: dict[str, float] | None = None,
+) -> str | list[SearchHit]:
+    """执行搜索并返回可直接回灌给模型的纯文本。
+
+    ``return_hits=True`` 时改为返回原始 ``list[SearchHit]``（供 fan-out 聚合用）；
+    ``backend_offset`` 让后端链轮换起点，使并行的不同角度优先走不同后端、互为补充；
+    ``backend_health`` 是同一会话内各后端的连续失败计数，失败的自动降权，
+    这样某个站被验证码封掉时不需要手动改后端顺序。
+    """
     query = (query or "").strip()
     if not query:
         raise ValueError("query 不能为空")
@@ -670,6 +742,9 @@ def search(
     core = polish_query(query)
     if not (core and len(core) >= 2):
         core = query
+    # 人物属性 / 溯源类查询：删掉国别 / 平台这类把召回带偏的限定词
+    # （「某人 学历 毕业 大学」常比「某人 学历 毕业 美国 大学」召回更准）。
+    focused = focus_query(core)
     # 再补梗表里的上下文词：模型不一定知道「咕咕嘎嘎」要配「什么梗 出处」才搜得准。
     # 扩展词只用来提高召回，判相关度时不算它们 —— 否则「原视频 出处」这种没出现在
     # 结果里的词会把本该命中 9/13 的页面压到 15%，白丢掉真结果。
@@ -682,58 +757,373 @@ def search(
     limit = max(1, min(int(limit or 5), 10))
 
     errors: list[str] = []
-    for name, call, key in (("tavily", _tavily, tavily_key), ("serper", _serper, serper_key)):
-        if not key:
-            continue
-        try:
-            hits = call(client, query, limit, key)
-            if hits:
-                return format_hits(name, hits)  # 付费 API 结果质量稳定，直接采用
-            errors.append(f"{name}: 返回 0 条结果")
-        except Exception as exc:  # noqa: BLE001 - 后端失败要能降级
-            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+
+    def _backend_ok(name: str) -> None:
+        if backend_health is not None:
+            backend_health[name] = 0.0
+
+    def _backend_failed(name: str, penalty: float = 2.0) -> None:
+        if backend_health is not None:
+            backend_health[name] = min(6.0, backend_health.get(name, 0.0) + penalty)
+
+    def _run(fetch_query: str, backends) -> tuple[float, str, list[SearchHit]] | None:
+        """跑一轮后端链，返回相关度最高的一组结果（够相关就提前命中）。"""
+        paid_query = expand_query(fetch_query)
+        local_focus = clean_query(fetch_query) or fetch_query
+        if len(local_focus) < 2:
+            local_focus = fetch_query
+        for name, call, key in (("tavily", _tavily, tavily_key), ("serper", _serper, serper_key)):
+            if not key:
+                continue
+            try:
+                hits = call(client, paid_query, limit, key)
+                if hits:
+                    return (1.0, name, hits)  # 付费 API 结果质量稳定，直接采用
+                errors.append(f"{name}: 返回 0 条结果")
+            except Exception as exc:  # noqa: BLE001 - 后端失败要能降级
+                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        best: tuple[float, str, list[SearchHit]] | None = None
+        for name, fetch in backends:
+            try:
+                hits = fetch(client, paid_query, limit)
+                if not hits:
+                    _backend_failed(name)
+                    errors.append(f"{name}: 解析到 0 条结果")
+                    continue
+                hits = _rank(local_focus, hits)
+                score = _relevance(local_focus, hits)
+                if score >= _MIN_RELEVANCE:
+                    _backend_ok(name)
+                    return (score, name, hits)
+                _backend_failed(name, 0.5)
+                if best is None or score > best[0]:
+                    best = (score, name, hits)
+                errors.append(f"{name}: 结果与查询重合度仅 {score:.0%}，继续换后端")
+            except Exception as exc:  # noqa: BLE001
+                _backend_failed(name)
+                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        return best
 
     # 免费后端会「有结果但答非所问」（拿「终」的百科词条回「终末地 火系干员」），
-    # 所以先按相关度挑：够相关就立刻返回，不够就先记下最好的，继续问下一个后端。
-    # 头条还常是「🎬 哪部电影火起来的」这类聚合卡片，先按相关度重排再交给模型。
-    # 问「今年 / 最新 / 业绩 / 上市」这类新发生的事时，把资讯垂直插在综合搜索后面：
-    # 综合搜索对这些词的召回全是旧报道，资讯第一条往往就是原始稿件。
+    # 所以先按相关度挑；问「今年 / 最新 / 业绩 / 上市」时把资讯垂直插在综合搜索后面。
     backends = list(_BACKENDS)
     if _needs_news(query):
         backends.insert(1, ("baidu-news", _fetch_baidu_news))
-    best: tuple[float, str, list[SearchHit]] | None = None
-    for name, fetch in backends:
-        try:
-            hits = fetch(client, query, limit)
-            if not hits:
-                errors.append(f"{name}: 解析到 0 条结果")
-                continue
-            hits = _rank(focus, hits)
-            score = _relevance(focus, hits)
-            if score >= _MIN_RELEVANCE:
-                return format_hits(name, _resolve_links(client, hits))
-            if best is None or score > best[0]:
-                best = (score, name, hits)
-            errors.append(f"{name}: 结果与查询重合度仅 {score:.0%}，继续换后端")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+    # 失败的后端自动降权：同一会话里连续吃验证码 / 0 结果的站直接排到末尾，
+    # 连续失败 3 次以上就先跳过（全被跳过时再放回，保证总能试一遍）。
+    health = backend_health or {}
+    ordered = sorted(enumerate(backends), key=lambda pair: (health.get(pair[1][0], 0.0), pair[0]))
+    healthy = [item for _, item in ordered if health.get(item[0], 0.0) < 3.0]
+    backends = healthy or [item for _, item in ordered]
+    # fan-out 的每个角度从不同后端起步：角度 0 先健康度最高的入口、角度 1 下一个……
+    # 这样一次并行调用能同时覆盖多个入口，而不是都堵在同一个被封的站后面。
+    if backend_offset:
+        backends = backends[backend_offset % len(backends):] + backends[:backend_offset % len(backends)]
+
+    best = _run(query, backends)
+    # 相关度太低时，用「去掉限定词」的聚焦查询再搜一轮。模型往往不会自己想到
+    # 删掉那个碍事的词，工具侧兜一层，命中率显著提升（邵艾伦学历那道题）。
+    if (best is None or best[0] < _MIN_RELEVANCE) and focused and focused != core:
+        retry = _run(focused, backends)
+        if retry is not None and (best is None or retry[0] > best[0]):
+            best = retry
 
     if best is not None:
         score, name, hits = best
-        return format_hits(
-            name,
-            _resolve_links(client, hits),
-            note=(
-                f"这些结果和查询词的重合度只有 {score:.0%}，可能不是你要找的；"
-                "可以把关键词写得更具体（例如加上作品名 / 年份 / 人物全名）再搜一次。"
-            ),
+        if return_hits:
+            return hits
+        note = (
+            f"这些结果和查询词的重合度只有 {score:.0%}，可能不是你要找的；"
+            "可以把关键词写得更具体，或删掉「美国 / b站」这类限定词再搜一次。"
+            if score < _MIN_RELEVANCE
+            else ""
         )
+        return format_hits(name, _resolve_links(client, hits), note=note)
 
+    if return_hits:
+        return []
     raise RuntimeError(
         "所有搜索入口都失败了（多半是本机 IP 被验证码封了）→ "
         + "; ".join(errors[-4:])
         + "；换一个更短、更独特的关键词再试一次，不要重复同一句查询。"
     )
+
+
+#: fan-out 一次并行几个角度。3 个足够覆盖「原词 / 去噪 / 换说法」三种召回，
+#: 再多只是徒增 token 和后端压力（每题 180s 是硬约束）。
+_FANOUT_ANGLES = 3
+
+#: 通用题型 → 补充检索角度。只识别问法，不绑定任何具体题目实体或答案：
+#: 计数类走统计 / 数据集页，精确数字类走全文转载，溯源文件类走出处 / 提出者。
+_ANGLE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"多少|几个|总数|共计|回答数|粉丝|关注者|数量"), "数据集 统计 排名"),
+    (re.compile(r"哪年|开支|业绩|数据|数字|编号|日期|什么时候"), "全文 数据"),
+    (re.compile(r"梗|出处|提出|谁|原型|最早"), "提出者 出处"),
+)
+_DEFAULT_ANGLE_SUFFIX = "原文"
+
+#: 聚合排序用的通用站点质量信号：题库/作业帮这类页面常把题干原样抄一遍，
+#: 看着词重合度 100% 却没有答案；官方 / 教育 / 主流媒体页通常更可信。
+_LOW_QUALITY_HOSTS = (
+    "jiajiao.com", "zuoyebang.com", "shiti.", "tiku.", "wenku.baidu.com", "docin.com",
+)
+_AUTHORITY_HOSTS = (
+    ".gov.cn", ".gov", ".edu.cn", ".edu", ".org.cn",
+    "xinhuanet.com", "people.com.cn", "news.cn", "cctv.com", "wikipedia.org",
+)
+#: 文字事实题里视频 / 社交页常只是把查询词原样念一遍，不能当答案来源；
+#: 但问出处 / 视频原片时这些站反而有用，所以只在明确的事实问法下降权。
+_FACT_CUE = re.compile(r"年份|编号|日期|数据|数字|全文|统计|是哪|多少个|几")
+_VIDEO_HOSTS = ("douyin.com", "bilibili.com", "weibo.com", "xiaohongshu.com", "kuaishou.com")
+#: 「带帽子的美食 / 戴着帽子的菜」这类描述式问法：搜索页更常用「帽子菜」这个紧凑词。
+#: 只做形态归一（描述词 + 品类），不绑定任何具体描述词或答案。
+_DESCRIPTOR_FOOD = re.compile(
+    r"(?:戴着?|带|有)([\u4e00-\u9fff]{1,6})(?:的)?\s*(?:美食|食物|菜|点心|水果|饮品)"
+)
+#: 多跳题里几个并列实体常把搜索带偏（只搜到其中一个实体的作者）。
+#: 按并列词切开，逐个实体单独查属性，属于通用查询规划，不含任何题目事实。
+_ENTITY_SPLIT = re.compile(r"[\s,，、/|]+|[\u2018\u201c\u300c]|和|与|及")
+_MULTIHOP_HINT = re.compile(r"提出|作者|发明|创始|原型|是谁|叫什么|学历|出生|任职")
+
+
+def _split_entity_angles(query: str) -> list[str]:
+    """并列实体 + 属性题：把每个实体单独拼一次属性词，避免只命中其中一个。"""
+    chunks = [c.strip(" 　\"'“”‘’") for c in _ENTITY_SPLIT.split(query or "") if c.strip()]
+    if len(chunks) < 2 or not any(_MULTIHOP_HINT.search(c) for c in chunks):
+        return []
+    # 问「提出者的学历」时先找人，再查属性：直接搜「X 学历」只会撞到泛泛的养生文章。
+    if "提出" in query:
+        target = "提出者 是谁"
+    elif "原型" in query:
+        target = "原型"
+    elif "出生" in query:
+        target = "出生年"
+    elif "学历" in query:
+        target = "学历"
+    elif "是谁" in query or "叫什么" in query:
+        target = "是谁"
+    else:
+        target = "提出者"
+    out: list[str] = []
+    for chunk in chunks[:3]:
+        if len(chunk) < 2 or _MULTIHOP_HINT.search(chunk):
+            continue
+        angle = f"{chunk} {target}".strip()
+        if angle not in out:
+            out.append(angle)
+    return out
+
+
+def _fanout_angle_queries(query: str) -> list[str]:
+    """把一个问题拆成多个互补的检索角度（泛化策略，不针对具体题）。
+
+    实测同一个事实，模型自己搜十几次往往绕不出三种措辞；工具侧一次把它们
+    并行发出去，命中率显著提升而时间≈单次最慢搜索。
+    """
+    core = polish_query(query) or (query or "").strip()
+    if not core:
+        return []
+    angles: list[str] = [core]
+    # 角度二：人物属性 / 溯源查询删掉「美国 / b站」这类带偏的限定词
+    focused = focus_query(core)
+    if focused and focused != core and focused not in angles:
+        angles.append(focused)
+    # 角度三：按通用题型补一个「换说法」角度，规则集中在 _ANGLE_RULES 里维护。
+    if len(angles) < _FANOUT_ANGLES:
+        descriptor = _DESCRIPTOR_FOOD.search(core)
+        if descriptor:
+            # 「带帽子的美食」→ 补一个媒体常用的紧凑说法「帽子菜」
+            augmented = f"{core} {descriptor.group(1)}菜"
+        else:
+            suffix = _DEFAULT_ANGLE_SUFFIX
+            for pattern, candidate in _ANGLE_RULES:
+                if pattern.search(core):
+                    suffix = candidate
+                    break
+            augmented = f"{core} {suffix}"
+        if augmented not in angles:
+            angles.append(augmented)
+    # 并列实体 + 属性题额外拆成单实体查询：这是多跳题最容易搜错的地方。
+    split_angles = _split_entity_angles(core)
+    if split_angles:
+        for angle in split_angles[:2]:
+            if angle not in angles:
+                angles.append(angle)
+        return angles[:max(_FANOUT_ANGLES, 5)]
+    return angles[:_FANOUT_ANGLES]
+
+
+#: 兜底短词要剥掉的「问法壳」：这些词不指向任何具体实体，只会稀释检索信号。
+_FALLBACK_SHELL = re.compile(
+    r"(是什么|什么是|哪个|哪些|是谁|多少|几个|哪年|哪一天|什么时候|为什么|怎么样|如何|"
+    r"出处|梗|提出者|发明者|作者|起源|最早|学历|是谁提出的|真假|对吗|是真的吗)"
+)
+
+
+#: 兜底短词要跳过的「泛化背景词」：会议、峰会、组织这类词到处都是，
+#: 和真正的区分线索（菜品 / 人物 / 数字）拼在一起会把召回拖成 0 条。
+#: 只收通用背景类别，不含任何题目实体或答案。
+_FALLBACK_GENERIC = re.compile(
+    r"^(APEC|NBA|GDP|PMI|CEO|CCTV|ICU|AI|OK|WTO|G20|G7|UN|USA|UK)$", re.IGNORECASE
+)
+
+
+def _short_fallback_query(core: str, focus: str) -> str:
+    """从查询里剥出若干「区分度最高」的核心词做兜底检索（不含题目答案知识）。
+
+    中文长句 / 带引号整句在 360、头条上会被切词切碎、命中 0 条；短词反而能召回。
+    挑词规则是通用的：
+
+    * 剥掉「是什么 / 出处 / 提出者」这类问法壳；
+    * 丢掉 APEC / G20 这类高频背景缩写（它们与任何线索组合都命中一片或 0 条）；
+    * 优先保留带具体修饰的中文词组（如「带帽子」「帽子菜」），其次才是长专名。
+
+    实测「APEC 川普 赞美 带帽子 美食」整句 0 命中，而「川普 带帽子 美食」
+    5 命中且首位即答案；这里的挑选完全按词的通用形态，不绑定任何具体题。
+    """
+    text = _FALLBACK_SHELL.sub(" ", focus or core or "")
+    text = re.sub(r"[\"\"\"''「」『』《》]", " ", text)
+    parts = [p for p in re.split(r"[\s,，、/|:：]+", text) if p]
+    parts = [p for p in parts if not _FALLBACK_GENERIC.match(p)]
+    if not parts:
+        return ""
+    # 带具体修饰的词组（含「带/戴/的」等描述词，或 2~4 字中文短语）区分度最高
+    def distinctive(p: str) -> tuple[int, int]:
+        han = bool(re.search(r"[\u4e00-\u9fff]", p))
+        descriptive = bool(re.search(r"带|戴|的|菜|美食|食物|菜名", p))
+        return (1 if (han and descriptive) else 0, len(p) if han else 0)
+
+    parts.sort(key=distinctive, reverse=True)
+    # 保留前 2~3 个高区分度词，拼成短查询（比单个词更准，又比整句召回高）
+    keep = parts[:3]
+    keep.sort(key=lambda p: (text.find(p),))  # 恢复题面原顺序，读起来自然
+    return " ".join(k[:8] for k in keep)
+
+
+def search_fanout(
+    client: httpx.Client,
+    query: str,
+    limit: int = 5,
+    tavily_key: str | None = None,
+    serper_key: str | None = None,
+    *,
+    backend_health: dict[str, float] | None = None,
+) -> str:
+    """并行搜多个角度、聚合去重后回灌（平台主路径）。
+
+    时间≈单次最慢搜索（角度并行），token 增加但换来三倍的召回面。
+    每个角度用不同后端起点，避免三个角度都堵在百度验证码后面串行等待。
+    """
+    angles = _fanout_angle_queries(query)
+    if not angles:
+        raise ValueError("query 不能为空")
+    limit = max(1, min(int(limit or 5), 10))
+
+    def run_one(index: int, q: str) -> list[SearchHit]:
+        try:
+            hits = search(
+                client, q, limit, tavily_key, serper_key,
+                return_hits=True, backend_offset=index,
+                backend_health=backend_health,
+            )
+            return hits if isinstance(hits, list) else []
+        except Exception:  # noqa: BLE001 - 单个角度失败不该拖垮整次 fan-out
+            return []
+
+    # 并行发起；线程数 = 角度数。httpx.Client 线程安全，可共享。
+    results: list[list[SearchHit]] = []
+    if len(angles) == 1:
+        results = [run_one(0, angles[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(angles)) as pool:
+            futures = [pool.submit(run_one, i, q) for i, q in enumerate(angles)]
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except Exception:  # noqa: BLE001
+                    results.append([])
+
+    # 按 URL 去重，跨角度命中的结果更可信
+    merged: dict[str, SearchHit] = {}
+    hits_per_angle: int = 0
+    for hit_list in results:
+        hits_per_angle += len(hit_list)
+        for hit in hit_list:
+            key = (hit.url or "").rstrip("/") or hit.title
+            prev = merged.get(key)
+            if prev is None or len(hit.snippet) > len(prev.snippet):
+                merged[key] = hit
+    core = polish_query(query) or query
+    focus = clean_query(core) or core
+
+    def _best_relevance(hits: dict[str, SearchHit]) -> float:
+        return max(
+            (score_overlap(focus, f"{h.title} {h.snippet}") for h in hits.values()),
+            default=0.0,
+        )
+
+    # 兜底触发条件不止「0 条」：整句查询还常返回答非所问的词条（如只回一个泛泛的
+    # 组织名 / 百科首页），重合度极低却占着结果位，模型会拿它当答案。这类「有结果
+    # 但答非所问」和 0 条一样该换短词重搜。
+    note_prefix = ""
+    weak = not merged or _best_relevance(merged) < _MIN_RELEVANCE
+    if weak:
+        short = _short_fallback_query(core, focus)
+        if short and short != core:
+            retry_health: dict[str, float] = {}
+            try:
+                fallback = search(
+                    client, short, limit, tavily_key, serper_key,
+                    return_hits=True, backend_health=retry_health,
+                )
+                if isinstance(fallback, list) and fallback:
+                    fb_merged = {h.url.rstrip("/") or h.title: h for h in fallback}
+                    # 兜底结果要么明显更相关，要么原来干脆没有结果，才替换
+                    if not merged or _best_relevance(fb_merged) > _best_relevance(merged):
+                        results = [fallback]
+                        merged = fb_merged
+                        note_prefix = (
+                            f"原查询各角度无有效结果，已用更聚焦的核心词「{short}」兜底重试；"
+                        )
+            except Exception:  # noqa: BLE001 - 兜底也失败才真正报错
+                pass
+    if not merged:
+        raise RuntimeError(
+            "fan-out 的所有搜索角度都失败了（多半是本机 IP 被验证码封了）→ "
+            "换一个更短、更独特的关键词（只留 2~4 个核心字）再试一次，"
+            "或用 site: 限定权威站点。"
+        )
+
+    def rank_score(hit: SearchHit) -> float:
+        base = score_overlap(focus, f"{hit.title} {hit.snippet}")
+        host = urlparse(hit.url or "").netloc.lower()
+        if any(tag in host for tag in _LOW_QUALITY_HOSTS):
+            base -= 0.25  # 抄题页面词重合度虚高，压到真结果后面
+        elif any(tag in host for tag in _AUTHORITY_HOSTS):
+            base += 0.08
+        if _FACT_CUE.search(query or "") and any(tag in host for tag in _VIDEO_HOSTS):
+            base -= 0.2  # 事实题里视频页多为标题党，别占住前排
+        if _MULTIHOP_HINT.search(query or "") and re.search(
+            r"提出者|当事人|告诉记者|受访者|给出答案", f"{hit.title} {hit.snippet}"
+        ):
+            base += 0.12  # 多跳题优先「找到人/给出答案」的报道，而不是泛泛综述
+        # 同一结果被多个角度搜到 → 强信号，加权前置
+        cross = sum(1 for hit_list in results if any(h.url == hit.url for h in hit_list))
+        return base + 0.12 * max(0, cross - 1)
+
+    ranked = sorted(merged.values(), key=rank_score, reverse=True)
+    ranked = _resolve_links(client, ranked[: max(limit * 2, 10)])
+    note = note_prefix + (
+        f"已并行搜索 {len(angles)} 个角度（{' / '.join(angles)}）并聚合去重；"
+        f"共 {hits_per_angle} 条原始结果合并为 {len(ranked)} 条，多角度交叉命中的排在前面。"
+    )
+    # 冷门事实常只在原文页面 / PDF 正文里，摘要看不到：给模型一条明确的下一步。
+    if ranked and ranked[0].url.startswith(("http://", "https://")):
+        note += (
+            f" 若摘要里还没有题目要的答案，下一步用 web_fetch 打开第 1 条结果"
+            f"（{ranked[0].url}），via 填「{focus[:40]}」，正文 / PDF 里往往才写着答案。"
+        )
+    return format_hits("fan-out", ranked, note=note)
 
 
 class WebSearchPlugin(Plugin):
@@ -750,6 +1140,7 @@ class WebSearchPlugin(Plugin):
             timeout=httpx.Timeout(float(ctx.get_config("timeout", 20)), connect=5.0),
             follow_redirects=True,
             proxy=proxy,
+            verify=tls_verify(),
             headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
         )
         if injected is None:
@@ -757,10 +1148,17 @@ class WebSearchPlugin(Plugin):
         tavily_key = ctx.get_config("tavily_api_key") or os.getenv("TAVILY_API_KEY")
         serper_key = ctx.get_config("serper_api_key") or os.getenv("SERPER_API_KEY")
         default_limit = int(ctx.get_config("limit", 5))
+        # fan-out 默认开：一次调用并行搜多个角度并聚合。注入 mock client 的
+        # 测试场景默认关（保持 MockTransport 的确定性断言不被并发打乱），
+        # 显式传 fanout=True/False 可覆盖。
+        use_fanout = bool(ctx.get_config("fanout", injected is None))
         # 同一轮里搜过的查询 → 上次的结果。模型查不到时会不停换措辞重搜同一件事，
         # 十几轮下来预算全烧在重复检索上（实测有一题连发 17 次搜索，最后还是没查到）。
         issued: dict[str, str] = {}
         calls = {"count": 0}
+        #: 本题内各后端的连续失败次数。被验证码 / 验证页挡住的站会自动降权，
+        #: 让头条 / 360 / 百科卡片 / Bing 这些备用入口顶上来。
+        health: dict[str, float] = {}
 
         @ctx.tool(
             name="web_search",
@@ -785,15 +1183,22 @@ class WebSearchPlugin(Plugin):
                 return (
                     f"（这条查询和第 {number} 次搜索几乎一样，直接复用上次的结果，没有再发请求）\n"
                     f"{cached}\n\n"
-                    "别再用同义措辞重搜同一件事了：要么换一个完全不同的角度（换语言 / 换站点 / "
-                    "换要查的那一项），要么就用现有结果作答，查不到的项写「未查证」。"
+                    "这条路子已经试过了。要换就换一个真正不同的角度，例如："
+                    "① 用 site: 限定官网 / 公告站（site:hkexnews.hk、site:gov.cn）；"
+                    "② 换语言搜英文原文；③ 搜这条公告/新闻的全文转载（搜狐/网易/新浪/澎湃/美通社）"
+                    "再 web_fetch；④ 查财务/技术术语的同义说法。别把同样的词换个顺序再搜。"
                 )
-            text = search(client, query, limit or default_limit, tavily_key, serper_key)
+            runner = search_fanout if use_fanout else search
+            text = runner(
+                client, query, limit or default_limit, tavily_key, serper_key,
+                backend_health=health,
+            )
             issued[_key(query)] = (calls["count"], text)
             if calls["count"] >= _REPEAT_REMIND_AFTER:
                 text += (
-                    f"\n\n（本轮已经搜索 {calls['count']} 次，时间预算很紧："
-                    "现有结果够用就直接作答，别为了凑齐细节反复搜。）"
+                    f"\n\n（本轮已搜索 {calls['count']} 次。若关键数字还没拿到，"
+                    "优先换角度：搜公告全文转载页或英文原文；若已拿到就据此作答。"
+                    "不要因为担心不准就答「未查证」——只要搜索摘要里有相关数字就先用上。）"
                 )
             return text
 

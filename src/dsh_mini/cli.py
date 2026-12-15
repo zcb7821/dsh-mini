@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -129,8 +132,27 @@ def chat(
         console=console,
     )
     agent.on_event = tui.on_event
+
+    # 全局崩溃兜底：任何未捕获异常都写日志到文件，并在窗口里打印出来，
+    # 避免独立控制台里错误一闪而过导致「闪退」看不到原因。
+    crash_log = PROJECT_ROOT / "chat_crash.log"
     try:
         tui.run()
+    except BaseException as exc:  # noqa: BLE001 - 兜底，绝不让窗口静默闪退
+        crash_text = f"[{datetime.now().isoformat(timespec='seconds')}] {type(exc).__name__}: {exc}\n"
+        crash_text += traceback.format_exc()
+        try:
+            crash_log.write_text(crash_text, encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+        console.print("\n[bold red]发生未预期错误（详情已写入 chat_crash.log）：[/bold red]")
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        if os.environ.get("DSH_SIMPLE_INPUT", "").strip() == "1":
+            try:
+                input("按回车键退出…")
+            except Exception:  # noqa: BLE001
+                pass
+        raise
     finally:
         runtime.dispose()
         close = getattr(llm, "close", None)

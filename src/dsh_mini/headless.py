@@ -457,6 +457,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_steps=_positive_int(options["max_steps"], 12),
             budget_seconds=_positive_float(options["budget"], 150.0),
         )
+        # 评测路径开收尾并行采样：两次不同温度并发作答取共识，token 增多但时间≈单次。
+        # 仅当平台下发的模型网关支持并发；失败会由 _final_answer 内部降级处理。
+        agent.parallel_final = True
+        # 零工具放弃守卫：题面点名要用工具却没调就想甩「没收到附件」，拦一次拉回检索。
+        agent.retry_giveup = True
+        # 检索去重：一轮里连发多条相似查询时只跑互不重合的角度，省掉原地打转的时间。
+        agent.dedupe_searches = True
         if options["trace"]:
 
             def on_event(event) -> None:

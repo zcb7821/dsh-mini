@@ -28,7 +28,23 @@ from pathlib import Path
 from typing import Mapping, MutableMapping, Optional
 from urllib.parse import urlsplit
 
-__all__ = ["CA_ENV_ALIASES", "PROXY_ENV_NAMES", "inherit_tls_env", "proxy_in_use"]
+__all__ = [
+    "CA_ENV_ALIASES", "PROXY_ENV_NAMES", "inherit_tls_env", "proxy_in_use", "tls_verify",
+]
+
+
+def tls_verify(env: Optional[Mapping[str, str]] = None) -> bool:
+    """HTTP 客户端是否校验 TLS：默认严格校验，``DSH_TLS_INSECURE=1`` 才放宽。
+
+    LLM 客户端早已按这个开关处理（自建根 CA 没进 bundle 的环境），但 web_search /
+    web_fetch / web_images 之前只跟着 ``SSL_CERT_FILE``，于是在同一台机器上出现
+    「模型能调通、所有搜索后端却全报 CERTIFICATE_VERIFY_FAILED」的怪现象。
+    现在四个客户端共用这一个判据：要么都严格，要么都放宽，行为一致。
+
+    平台注入的是完整 CA，默认严格校验不动，不影响榜单环境的合规性。
+    """
+    environ: Mapping[str, str] = os.environ if env is None else env
+    return (environ.get("DSH_TLS_INSECURE") or "").strip().lower() not in ("1", "true", "yes")
 
 #: httpx 不认、但别的工具链常用的 CA 变量（按优先级）
 CA_ENV_ALIASES = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")

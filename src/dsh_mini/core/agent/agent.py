@@ -56,6 +56,52 @@ class Agent:
         #: 所以宁可提前收尾答出来。``None`` 表示不限（交互式 TUI 用）。
         self.budget_seconds = budget_seconds
         self.last_scope: AgentScope | None = None
+        #: 证据账本：每轮工具结果进来时抽取的「候选数字 / 专名」。
+        #: 会话历史会被 trim 永久裁掉早期结果，但这些碎片在收尾作答时最有用 ——
+        #: 单独留一份，收尾时强制回灌，避免模型「搜到了却被裁掉 → 答未查证」。
+        self.evidence_ledger: list[str] = []
+        #: 线索句：带上下文的原文句子（数字 / 定义 / 引号短语所在的那句）。
+        #: 冷门题只看孤立的数字碎片判断不了口径，给出整句模型才能对上题面条件。
+        self.evidence_clues: list[str] = []
+        #: 本题题面（run_loop 开始时写入），抽取线索句时用来挑「讲同一件事」的句子。
+        self.current_question = ""
+        #: 收尾阶段并行多采样取共识（评测路径开、测试路径关）。token 增多但
+        #: 时间≈单次，用不同温度各答一次，取覆盖账本候选最多的那份，降低
+        #: flash 模型单次采样「漏看关键数字 / 答未查证」的偶然性。
+        self.parallel_final = False
+        #: 评测路径开：题面明文要求用工具、模型却一次工具都没调就想放弃作答时，
+        #: 拦一次并提醒它先用工具，避免「没收到附件 / 无法确认」这种必错回答直接交卷。
+        self.retry_giveup = False
+        #: 评测路径开：连发高度相似的检索词时（同轮或跨轮），只保留互不重合的
+        #: 角度，其余回灌「已由相似查询覆盖」的提示而不真跑，避免原地打转拖慢单题。
+        self.dedupe_searches = False
+        #: 跨轮去重状态：本任务已经真正执行过的检索词。模型常把同一个问题拆成
+        #: 多轮、每轮换个说法搜十几遍，单轮去重拦不住，必须在 Agent 级别累计。
+        self.seen_queries: list[str] = []
+        #: 每题真实执行的搜索次数。相似度去重可能漏判换说法的查询，硬上限兜底：
+        #: 超过就回灌提示不真跑，杜绝单题搜十几二十次拖到超时。
+        self.search_runs = 0
+
+    def remember_evidence(self, texts) -> None:
+        """把工具结果里的候选数字 / 专名与线索句累积进账本（去重、限量、保序）。"""
+        from ..text import extract_answer_candidates, extract_evidence_clues
+
+        # extract_answer_candidates 收的是「一段段文本」的序列；直接传字符串会被
+        # 逐字符遍历，抽出 '5' '7' '3' 这种碎片。这里统一包成列表。
+        corpus = [texts] if isinstance(texts, str) else list(texts)
+        for piece in extract_answer_candidates(corpus, limit=12):
+            if piece not in self.evidence_ledger:
+                self.evidence_ledger.append(piece)
+        # 账本本身也要封顶：十几轮搜索最多留 60 个片段，够模型挑又不撑爆上下文。
+        if len(self.evidence_ledger) > 60:
+            self.evidence_ledger = self.evidence_ledger[-60:]
+
+        # 线索句按题面挑相关的，保留最近 10 句（早的结果已被搜索排序筛过一轮）。
+        for sentence in extract_evidence_clues(corpus, focus=self.current_question, limit=4):
+            if sentence not in self.evidence_clues:
+                self.evidence_clues.append(sentence)
+        if len(self.evidence_clues) > 10:
+            self.evidence_clues = self.evidence_clues[-10:]
 
     # ------------------------------------------------------------------ 主流程
     def run(self, user_text: str) -> str:

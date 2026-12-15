@@ -52,9 +52,11 @@ WEB = Preset(
     description="在 minimal 上追加联网能力：web_search / web_fetch / web_images",
     plugins=("session", "builtin_tools", "web_search", "web_fetch", "web_images"),
     config={
-        "web_search": {"timeout": 20, "limit": 5},
-        "web_fetch": {"timeout": 25, "max_chars": 6000},
-        "web_images": {"timeout": 20, "limit": 6},
+        # 搜素后端被反爬封 IP 时会等满超时才降级：20s→12s，正常搜索 1-2s 就返回，
+        # 缩短的只是被封后端的空等时间（评测单题有硬时限，省下的就是净赚）。
+        "web_search": {"timeout": 16, "limit": 5},
+        "web_fetch": {"timeout": 18, "max_chars": 6000},
+        "web_images": {"timeout": 15, "limit": 6},
     },
 )
 

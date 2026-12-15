@@ -290,3 +290,18 @@ def test_proxy_in_use_reports_none_when_unset(monkeypatch: pytest.MonkeyPatch) -
 
     assert net.proxy_in_use() is None
 
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("1", False), ("true", False), ("YES", False), ("", True), ("0", True)],
+)
+def test_tls_verify_honors_insecure_flag(value: str, expected: bool) -> None:
+    """模型客户端和 web_* 插件必须共用同一个 TLS 判据，避免「模型通、搜索全挂」。"""
+    env = {"DSH_TLS_INSECURE": value}
+    assert net.tls_verify(env) is expected
+
+
+def test_tls_verify_strict_by_default() -> None:
+    """平台注入完整 CA，默认必须严格校验，榜单环境不受本地排障开关影响。"""
+    assert net.tls_verify({}) is True

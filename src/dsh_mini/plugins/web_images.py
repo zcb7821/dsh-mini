@@ -25,6 +25,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from ..core.net import tls_verify
 from ..core.plugin import Context, Plugin
 from .query_plan import QueryPlan, plan_queries, score_overlap
 
@@ -469,6 +470,7 @@ class WebImagesPlugin(Plugin):
             timeout=httpx.Timeout(float(ctx.get_config("timeout", 20)), connect=5.0),
             follow_redirects=True,
             proxy=proxy,
+            verify=tls_verify(),
             headers=_HEADERS,
         )
         ctx.on_dispose(client.close)

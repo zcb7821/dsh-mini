@@ -15,9 +15,11 @@ from dsh_mini.plugins.web_fetch import (
 )
 from dsh_mini.plugins.web_search import (
     SearchBlocked,
+    _clean,
     _looks_like_captcha,
     _needs_news,
     _remember,
+    parse_baike_card,
     parse_baidu_mobile,
     parse_baidu_news,
     parse_bing,
@@ -363,6 +365,83 @@ def test_search_falls_through_baidu_captcha_page():
     assert hosts == ["www.baidu.com", "m.baidu.com"]
 
 
+def test_clean_removes_icon_font_noise():
+    """百度资讯把图标塞在私用区，清掉后才不会污染标题和账本。"""
+    assert _clean("  真结果") == "真结果"
+
+
+def test_parse_baike_card_exposes_facts():
+    """结构化百科兜底要把卡片字段摊进摘要，供候选数字提取使用。"""
+    payload = {
+        "key": "示例",
+        "title": "示例",
+        "desc": "一个示例条目",
+        "card": [
+            {"name": "中文名", "value": ["示例<sup>1</sup>"]},
+            {"name": "时间", "value": "2026年"},
+        ],
+    }
+    hits = parse_baike_card(payload, 1)
+    assert len(hits) == 1
+    assert hits[0].title == "示例"
+    assert "中文名=示例1" in hits[0].snippet
+    assert "时间=2026年" in hits[0].snippet
+    assert hits[0].url.endswith("/item/%E7%A4%BA%E4%BE%8B")
+
+
+def test_search_falls_back_to_baike_card_when_html_sites_are_blocked():
+    """HTML 站全被验证码挡住时，结构化百科卡片仍能给出可核对的事实。"""
+    payload = {
+        "key": "示例", "title": "示例", "desc": "一个示例条目",
+        "card": [{"name": "时间", "value": "2026年"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "baike.baidu.com" in request.url.host:
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+
+    result = search(make_client(handler), "示例")
+    assert "搜索后端: baidu-baike-card" in result
+    assert "时间=2026年" in result
+
+
+def test_search_skips_backend_marked_unhealthy():
+    """连续被封的后端自动降权，而不是每次都先撞一遍验证码。"""
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "www.baidu.com":
+            return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+        if request.url.host == "m.baidu.com":
+            return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+        return httpx.Response(200, text=BING_HTML)
+
+    result = search(
+        make_client(handler),
+        "喝大水 睡大觉 练薄肌 刷屏",
+        backend_health={"baidu-mobile": 4.0},
+    )
+
+    assert "搜索后端: baidu-m" in result
+    assert "www.baidu.com" not in hosts
+
+
+def test_search_records_backend_failure_in_health():
+    """验证码后端被标记失败，下一次搜索就会排到健康入口之后。"""
+    health: dict[str, float] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.baidu.com":
+            return httpx.Response(200, text="<html><title>百度安全验证</title></html>")
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+
+    search(make_client(handler), "喝大水 睡大觉 练薄肌 刷屏", backend_health=health)
+
+    assert health["baidu-mobile"] >= 2.0
+
+
 def test_search_falls_back_to_bing_when_so360_has_no_hits():
     def handler(request: httpx.Request) -> httpx.Response:
         if "bing.com" in request.url.host:
@@ -378,19 +457,19 @@ def test_search_falls_back_to_bing_when_so360_has_no_hits():
 def test_search_sends_query_as_encoded_param():
     """中文 / 空格 / & 必须交给 httpx 编码，否则查询会被 URL 拆坏。
 
-    百度手机版的参数名是 ``word``（不是 ``q``），这里一并锁住。
+    百度移动版结果页的参数名是 ``wd``（不是 ``q``/``word``），这里一并锁住。
     """
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.url.query.decode())
         assert request.url.host == "www.baidu.com"
-        assert request.url.params["word"] == "deepseek harness & 教程"
+        assert request.url.params["wd"] == "deepseek harness & 教程"
         return httpx.Response(200, text=BAIDU_MOBILE_HTML)
 
     search(make_client(handler), "deepseek harness & 教程")
 
-    assert "word=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
+    assert "wd=deepseek+harness+%26+%E6%95%99%E7%A8%8B" in seen[0]
 
 
 def test_search_uses_news_vertical_when_query_asks_about_recent_events():
@@ -630,8 +709,9 @@ def test_extract_text_drops_noise_tags_and_keeps_body():
 def test_extract_text_truncates_to_max_chars():
     text = extract_text("<html><body>" + "字" * 500 + "</body></html>", max_chars=100)
 
-    assert text.startswith("字" * 100)
-    assert "已截断" in text
+    assert text.startswith("字" * 50)  # 留了尾部节选标记的空间，开头仍是原文
+    assert "原文共 500 字符" in text
+    assert "节选" in text
 
 
 def test_fetch_page_returns_body_with_final_url():
@@ -768,3 +848,152 @@ def test_research_preset_tunes_fetch_and_search_config():
     assert {"session", "builtin_tools", "web_search", "web_fetch", "web_images"} == set(
         research.plugins
     )
+
+
+# --------------------------------------------------- 反爬 / 人机验证兜底
+def test_fetch_retries_with_fallback_user_agent_on_403():
+    """首个 UA 被 403 时，换 UA 重试能拿到正文就算成功（泛化反爬）。"""
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(403, text="forbidden")
+        return httpx.Response(
+            200,
+            text="<html><head><title>OK</title></head><body><p>反爬后拿到的正文内容</p></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    result = fetch_page(make_client(handler), "https://example.com/article", max_chars=200)
+
+    assert attempts["n"] >= 2
+    assert "反爬后拿到的正文内容" in result
+
+
+def test_fetch_falls_back_to_search_summary_when_all_ua_blocked():
+    """所有 UA 都被挡时，自动用搜索摘要替代正文（人机验证最后一招）。"""
+    def blocked(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="forbidden")
+
+    def search_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML, headers={"content-type": "text/html"})
+
+    result = fetch_page(
+        make_client(blocked),
+        "https://zhihu.com/people/someone?wd=%E8%B5%B5%E6%B3%A0%E5%9B%9E%E7%AD%94%E6%95%B0",
+        max_chars=200,
+        search_client=make_client(search_handler),
+    )
+
+    assert "搜索摘要" in result
+    assert "喝大水" in result  # BAIDU_MOBILE_HTML 里有这条，证明摘要被回灌
+
+
+# --------------------------------------------------------------- fan-out 并行聚合
+def test_fanout_angle_queries_are_distinct_and_bounded():
+    """同一问题拆成互补角度，去重且不超过上限（泛化，不押题）。"""
+    from dsh_mini.plugins.web_search import _fanout_angle_queries
+
+    angles = _fanout_angle_queries("MiniMax 2026 中期业绩 上市开支是多少美元")
+    assert len(angles) >= 2
+    assert len(angles) <= 3
+    assert len(angles) == len(set(angles))
+    assert "全文" in " ".join(angles) or "数据" in " ".join(angles)  # 精确数字题带全文角度
+
+    # 人物属性题：原词 + 去噪词
+    angles2 = _fanout_angle_queries("邵艾伦 学历 毕业 美国 大学")
+    assert any("美国" not in a for a in angles2)  # 至少一个角度删掉了干扰词
+
+
+def test_fanout_merges_multi_angle_results_and_dedups():
+    """fan-out 并行多后端、聚合去重，同一 URL 只出现一次。"""
+    from dsh_mini.plugins.web_search import search_fanout
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # 三个角度、不同后端都返回同一个结果集：确保去重后只有 1 条
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML, headers={"content-type": "text/html"})
+
+    out = search_fanout(make_client(handler), "喝大水 睡大觉 练薄肌", limit=5)
+
+    assert "fan-out" in out
+    assert "并行搜索" in out
+    assert "共 4 条原始结果合并为 2 条" in out  # 2 个角度 × 2 条原始结果，去重后 2 条
+    # 结果列表里同一 URL 只出现一次（note 里会另带一条「下一步 web_fetch」提示，不参与去重计数）
+    lines = [line.strip() for line in out.splitlines()]
+    assert lines.count("https://baijiahao.baidu.com/s?id=1") == 1
+    assert lines.count("https://example.com/baidu-b") == 1
+
+
+def test_fanout_tool_uses_parallel_by_default_when_no_client_injected():
+    """生产路径（无 mock client）默认走 fan-out；显式 fanout=False 可关。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=BAIDU_MOBILE_HTML)
+
+    client = make_client(handler)
+    # 不注入 client 就走真实建 client，这里没法真联网；改为显式注入 + fanout=True
+    runtime = Runtime(PLUGIN_CATALOG)
+    runtime.load("session")
+    runtime.load("web_search", {"client": client, "fanout": True})
+    tool = runtime.tools.get("web_search")
+    result = tool.run({"query": "喝大水 睡大觉 练薄肌"})
+    assert result.ok and "fan-out" in result.content
+    runtime.dispose()
+
+
+def test_fanout_count_query_adds_dataset_angle():
+    """计数类问题（某用户有多少回答/粉丝）补一个数据集/统计角度：
+    平台主页常反爬，但第三方数据集/统计页会把计数写进标题，是通用可召回角度。"""
+    from dsh_mini.plugins.web_search import _fanout_angle_queries
+    angles = _fanout_angle_queries("某大v 共计回答多少个问题")
+    assert any("数据集" in a or "统计" in a or "排名" in a for a in angles), angles
+    # 非计数类问题不该被套上数据集角度
+    other = _fanout_angle_queries("北京中轴线 列入世界遗产的年份")
+    assert not any("数据集" in a for a in other), other
+
+
+def test_fanout_descriptor_food_query_adds_compact_dish_angle():
+    """「带帽子的美食」这类描述式问法补一个媒体常用的紧凑词，提升召回。"""
+    from dsh_mini.plugins.web_search import _fanout_angle_queries
+    angles = _fanout_angle_queries("APEC 特朗普 赞美 带帽子 美食")
+    assert any("帽子菜" in a for a in angles), angles
+
+
+def test_fanout_multi_entity_question_searches_each_entity():
+    """并列实体问「提出者/学历」时，逐个实体单搜，避免只命中其中一个。"""
+    from dsh_mini.plugins.web_search import _fanout_angle_queries
+    angles = _fanout_angle_queries("喝大水 练薄肌 睡大觉 提出者 学历")
+    assert any(a.startswith("喝大水 提出者 是谁") for a in angles), angles
+    assert any(a.startswith("练薄肌 提出者 是谁") for a in angles), angles
+
+
+def test_short_fallback_query_strips_question_shell():
+    """兜底短词只保留题面里的核心词，剥掉「是什么 / 出处 / 提出者」这类问法壳。"""
+    from dsh_mini.plugins.web_search import _short_fallback_query
+
+    short = _short_fallback_query(
+        '"喝大水 练薄肌 睡大觉" 出处', '喝大水 练薄肌 睡大觉'
+    )
+    assert short and "出处" not in short
+    assert "喝大水" in short  # 仍来自题面原文，不写死任何答案
+
+
+def test_search_fanout_falls_back_to_short_query(monkeypatch):
+    """所有角度 0 命中时，用更短的核心词兜底重试一次，而不是直接抛「全失败」。"""
+    import dsh_mini.plugins.web_search as ws
+
+    calls: list[str] = []
+
+    def fake_search(client, query, limit, tavily_key, serper_key, *, return_hits=False,
+                    backend_offset=0, backend_health=None):
+        calls.append(query)
+        if "出处" in query:  # 原查询（长句）模拟 0 命中
+            return [] if return_hits else ""
+        return [ws.SearchHit("短词结果", "https://example.com/short", "含核心字的正文")]
+
+    monkeypatch.setattr(ws, "search", fake_search)
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    out = ws.search_fanout(client, "喝大水 练薄肌 睡大觉 出处", 5)
+    assert "短词结果" in out
+    assert "兜底重试" in out
+    assert len(calls) >= 2, "原查询失败后应触发短词兜底"

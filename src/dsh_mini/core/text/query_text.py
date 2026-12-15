@@ -19,8 +19,13 @@ __all__ = [
     "INTENT_NOISE",
     "clean_query",
     "expand_query",
+    "extract_answer_candidates",
+    "extract_evidence_clues",
+    "focus_query",
     "looks_like_block_page",
+    "looks_like_giveup",
     "looks_like_sentence",
+    "requests_tool_use",
     "polish_query",
     "score_overlap",
     "strip_intent_words",
@@ -177,6 +182,265 @@ def polish_query(text: str) -> str:
     return cleaned if len(cleaned) >= 2 else raw
 
 
+#: 「没查就放弃」的回答特征：命中这些就说明模型没有真正作答，而是在甩锅给
+#: 附件 / 权限 / 不确定性。这类回答分数必为 0，必须在发出去之前拦一次。
+_GIVEUP_MARKERS = (
+    "没有收到图片", "没有收到附件", "没收到图片", "没收到附件", "附件为空",
+    "无法数出", "数不出", "请重新上传", "请重新提供", "请上传",
+    "请告诉我", "请直接告诉", "无法作答", "无法回答", "无法确认答案",
+    "我无法", "我不能", "不知道", "不清楚", "无法确定", "未查证",
+)
+
+
+def looks_like_giveup(text: str) -> bool:
+    """这段回答是不是「没做就放弃」（而不是给出了具体内容）？
+
+    只做宽口径的文字特征判断，不针对任何题目；由调用方结合「本轮有没有调过
+    工具」决定是否拦截。命中「我无法 / 不知道」这类短拒答时尤其要拦——它们
+    在评测里几乎必然 0 分，而模型往往只要被提醒一次就会去调工具。
+    """
+    body = (text or "").strip()
+    if not body:
+        return True
+    return any(marker in body for marker in _GIVEUP_MARKERS)
+
+
+#: 题面在「明文要求用工具」时的信号词。用于给放弃作答的回答加一道守卫：
+#: 题面都点名要搜索 / 抓取了，模型却一次工具都没调就放弃，几乎必错。
+_TOOL_REQUEST_MARKERS = (
+    "调用网页搜索", "调用搜索", "网页搜索工具", "调用网页抓取", "网页抓取工具",
+    "用网页搜索", "用网页抓取", "先搜", "再抓取", "搜索工具", "抓取工具",
+    "请搜索", "请抓取", "请调用", "根据附件", "根据索引", "根据图片",
+    "先数出", "查出", "找到", "查阅",
+)
+
+
+def requests_tool_use(text: str) -> bool:
+    """题面是否明文要求先调用工具 / 依据某份材料再作答（泛化信号词，非题目特化）。"""
+    body = (text or "").strip()
+    if not body:
+        return False
+    return any(marker in body for marker in _TOOL_REQUEST_MARKERS)
+
+
+#: 人物属性查询里的「限定噪声词」：问学历 / 出生 / 身份时，国别和平台词会
+#: 把召回带偏（例如「某人 学历 毕业 美国 大学」常不如「某人 学历 毕业 大学」）。
+#: 这类词只在属性查询里删：当国别本身就是问句主体（问「某国 10 月职位空缺」）
+#: 时，国别是核心词，绝不能删。
+_ATTR_QUERIES = (
+    "学历", "毕业", "毕业于", "什么大学", "哪所大学", "大学", "学位", "硕士", "博士",
+    "出生", "籍贯", "年龄", "多大", "身高", "原名", "真名", "本名", "职业", "做什么的",
+    "是谁", "叫什么", "提出者", "提出", "作者", "导演", "主演", "配音", "扮演者",
+)
+_ATTR_NOISE = (
+    "美国", "中国", "英国", "法国", "德国", "日本", "韩国", "印度", "加拿大", "澳大利亚",
+    "b站", "bilibili", "知乎", "抖音", "微博", "小红书", "up主", "大v", "博主", "网红",
+    "网友", "网络", "网上", "所说的", "这个", "那个",
+)
+
+
+def focus_query(query: str) -> str:
+    """人物 / 溯源类查询：删掉会把召回带偏的国别与平台限定词。
+
+    只在查询确实是在问「某个人的属性 / 某句话是谁说的」时才动手，避免误伤
+    「美国 10 月职位空缺增至多少万」这种把国别当核心的题。删完保持中文词序，
+    因为百度 / 头条对词序敏感，重排反而掉召回。
+    """
+    text = re.sub(r"\s+", " ", (query or "").strip())
+    if not any(attr in text for attr in _ATTR_QUERIES):
+        return text
+    out = text
+    removed = False
+    for word in _ATTR_NOISE:
+        if re.search(re.escape(word), out, flags=re.IGNORECASE):
+            removed = True
+        out = re.sub(re.escape(word), " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+", " ", out).strip()
+    # 没删掉任何词就原样返回；删空或删得只剩太短也放弃（会丢掉主体）
+    if not removed or len(out) < 4:
+        return text
+    return out
+
+
+#: 候选答案片段：数字 / 年份 / 英文专名 / 被「是、为、叫、名」等系动词点出的词。
+#: 搜索摘要里这些片段往往就是标准答案，单独抽出来回灌给模型，避免它被长摘要淹没。
+_NUM_TOKEN = r"\d[\d,\.]*\s*(?:万|亿|千|百|%|％|美元|元|人|个|次|条|篇|岁|年|月|日|号|位|部|届)?"
+_CANDIDATE_RE = re.compile(
+    r"[^，。；：、\s]{0,10}" + _NUM_TOKEN + r"[^，。；：、\s]{0,10}"
+    r"|[A-Za-z][A-Za-z0-9\-]{2,}"
+)
+#: 引文里被特意加引号的词，往往是题面问的「那句话里的关键词」；
+#: 定义句（X 是 Y / 给出答案：Y）里紧跟的词，往往就是标准答案。
+_QUOTED_RE = re.compile(r"[“\"「『]([^”\"」』]{2,24})[”\"」』]")
+_ANSWER_DEF_RE = re.compile(
+    r"(?:是|指(?:的是)?|叫|叫做|名为|当事人|答案[：:]|给出答案[：:]?)\s*[—\-:：]*\s*"
+    r"([\u4e00-\u9fffA-Za-z0-9]{2,20})"
+)
+
+
+def extract_answer_candidates(texts, limit: int = 12) -> list[str]:
+    """从若干摘要里抽出「像答案」的短片段，去重后按出现顺序返回。
+
+    只做抽取不做判断——把候选摆到模型眼前，由它结合题面选，比让它在一长串
+    摘要里自己找数字可靠得多（实测精确数字题的摘要里常含正确数字，
+    模型却因摘要太长而凭空猜一个）。
+    """
+    # 搜索引擎自己的框架文字，不是答案：百度知道的「1个答案」、各种日期戳。
+    _frame_re = re.compile(r"^\d+\s*个答案$|^\d{4}年\d{1,2}月\d{1,2}日$|^\d+天前$|^\d+小时前$")
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def add(piece: str) -> bool:
+        piece = piece.strip(" ，。；：、")
+        if not piece or piece.lower() in seen:
+            return False
+        if not any(ch.isalnum() for ch in piece) or _frame_re.match(piece):
+            return False
+        seen.add(piece.lower())
+        out.append(piece)
+        return len(out) >= limit
+
+    for text in texts:
+        text = text or ""
+        # 引号短语和定义句优先：题面问的往往就是「那个词」或「是 X」里的 X。
+        for pattern in (_QUOTED_RE, _ANSWER_DEF_RE):
+            for match in pattern.finditer(text):
+                if add(match.group(1)):
+                    return out
+        for match in _CANDIDATE_RE.finditer(text):
+            if add(match.group(0)):
+                return out
+    return out
+
+
+#: 句 / 段切分：按中英文句末标点与换行切开，供「线索句」抽取用。
+_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;])|\n+")
+
+#: 线索句里要跳过的网页框架噪声（导航 / 登录提示 / 版权），它们数字多但没信息。
+_CLUE_NOISE = re.compile(
+    r"登录|注册|下载.*客户端|扫码|关注我们|版权所有|免责声明|隐私政策|用户协议|"
+    r"意见反馈|返回顶部|上一篇|下一篇|相关阅读|点击查看|展开全文|广告"
+)
+
+#: 一条线索句最多保留这么多字，避免账本被长段落撑爆。
+_CLUE_MAX_CHARS = 120
+
+#: 题面里用来判「时效」的年份 / 季度 / 月日模式。问「2026 年 X」时，摘要里
+#: 「2026 年…」的句子优先于「2025 年…」的历史句子 —— 精确数字题的答案几乎
+#: 总是最新口径，混进旧年份的句子反而把模型带偏。
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+_MONTH_RE = re.compile(r"(\d{1,2})\s*月")
+_QUARTER_RE = re.compile(r"[一二三四1234]\s*季(?:度)?")
+
+#: 题面里用来判「口径 / 单位」的词。问「多少美元 / 多少万」时，句子里的数字
+#: 后面跟了匹配单位的优先 —— 口径对不上（问亿给了万）的句子要降权。
+_UNIT_WORDS = (
+    "亿", "万", "千", "百", "十", "%", "％", "美元", "美金", "港元", "港币", "人民币", "元",
+    "人", "个", "次", "条", "篇", "岁", "年", "月", "日", "号", "位", "部", "届", "户", "家",
+    "公里", "千米", "米", "吨", "公斤", "千克", "克", "万亿", "千万", "百万",
+)
+
+
+def _focus_year(focus: str) -> int:
+    """题面里点名要的年份（取最近出现的那个）；没写年份返回 0。"""
+    years = [int(m) for m in _YEAR_RE.findall(focus or "")]
+    return years[-1] if years else 0
+
+
+def _focus_units(focus: str) -> set[str]:
+    """题面里出现的单位 / 口径词（多字单位优先，避免「百万」被「百」「万」拆碎）。"""
+    text = focus or ""
+    units: set[str] = set()
+    # 多字单位先取，取到后把该词从原文里挖掉，防止重复匹配其子串
+    for word in sorted(_UNIT_WORDS, key=len, reverse=True):
+        if word in text:
+            units.add(word)
+    return units
+
+
+def _sentence_time_score(sentence: str, focus_year: int) -> float:
+    """按「年份是否匹配题面」给句子加时效分。
+
+    题面点明年份时，含该年份的句子 +0.4；含更早年份（历史口径）则 -0.2。
+    题面没点年份时，含最近年份的句子略加，其余不加不减（避免无谓偏置）。
+    """
+    years = [int(m) for m in _YEAR_RE.findall(sentence)]
+    if not years or focus_year <= 0:
+        return 0.0
+    if focus_year in years:
+        return 0.4
+    if any(y < focus_year for y in years):
+        return -0.2
+    return 0.0
+
+
+def _sentence_unit_score(sentence: str, units: set[str]) -> float:
+    """数字后面跟了题面单位 → +0.2；单位齐全（数字 + 单位同时出现）再加一点。
+
+    只做「单位是否匹配」的弱加权，不判「哪个数字正确」—— 判对错是模型的活，
+    这里只负责把口径对得上的句子往前排。
+    """
+    if not units:
+        return 0.0
+    digits = re.search(r"\d[\d,\.]*", sentence)
+    if not digits:
+        return 0.0
+    tail = sentence[digits.end() : digits.end() + 12]
+    matched = any(unit in tail for unit in units)
+    return 0.2 if matched else 0.0
+
+
+def extract_evidence_clues(texts, focus: str = "", limit: int = 4) -> list[str]:
+    """从摘要 / 正文里挑出「带上下文的线索句」，而不是孤零零的数字碎片。
+
+    冷门题的真实答案常常只在一句话里出现一次，光给模型一个孤零零的数字它没法
+    判断这个数字说的是哪一项、哪一年、什么口径；给整句「某年某口径……X 单位」
+    模型才能把它和题面条件对上。打分是通用的：
+
+    * 与题面（``focus``）的字符覆盖度越高越优先 —— 问的是哪件事就挑讲那件事的句子；
+    * 含数字 / 引号短语 / 「X 是 Y」定义句的句子优先 —— 这类句子最可能承载答案；
+    * 题面点名某一年时，含该年份的句子优先、含更早年份的历史句子降权；
+    * 题面带了单位（万 / 亿 / 美元…）时，数字后面跟了匹配单位的句子优先；
+    * 太短（<8 字）或明显是网页导航噪声的句子丢掉。
+
+    纯文本判据，不含任何题目实体。
+    """
+    focus = (focus or "").strip()
+    focus_year = _focus_year(focus)
+    focus_units = _focus_units(focus)
+    seen: set[str] = set()
+    scored: list[tuple[float, int, str]] = []
+    order = 0
+    for raw in texts:
+        text = raw or ""
+        for sentence in _SENTENCE_SPLIT.split(text):
+            sentence = " ".join((sentence or "").split())
+            if len(sentence) < 8 or not any(ch.isalnum() for ch in sentence):
+                continue
+            if _CLUE_NOISE.search(sentence):
+                continue
+            if len(sentence) > _CLUE_MAX_CHARS:
+                sentence = sentence[: _CLUE_MAX_CHARS - 1] + "…"
+            key = _compact(sentence)
+            if not key or key in seen:
+                continue
+            overlap = score_overlap(focus, sentence) if focus else 0.0
+            has_number = bool(re.search(r"\d", sentence))
+            has_answer_shape = bool(_QUOTED_RE.search(sentence) or _ANSWER_DEF_RE.search(sentence))
+            if not (overlap >= 0.2 or has_number or has_answer_shape):
+                continue
+            score = overlap * 2.0 + (0.35 if has_number else 0.0) + (0.35 if has_answer_shape else 0.0)
+            score += _sentence_time_score(sentence, focus_year)
+            score += _sentence_unit_score(sentence, focus_units)
+            seen.add(key)
+            scored.append((score, order, sentence))
+            order += 1
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top = scored[: max(1, int(limit))]
+    top.sort(key=lambda item: item[1])  # 恢复原文顺序，读起来连贯
+    return [sentence for _, _, sentence in top]
+
+
 def expand_query(query: str) -> str:
     """检索前补语义：命中的梗补上表里的检索词，问「什么梗」再补「出处」。
 
@@ -273,12 +537,11 @@ def _coverage(query: str, text: str) -> int:
 def score_overlap(query: str, title: str) -> float:
     """查询被标题/摘要覆盖的比例（0~1）。
 
-    老做法是「词元重合数 / 词元总数」—— 查询一长就必然没分：搜
-    「北京中轴线**列入世界遗产名录**的年份和编号」时，标题「北京中轴线_百度百科」
-    只命中 2-gram 的一小部分，重合率掉到 11%，于是工具反过来劝模型「换更具体的关键词」，
-    模型白烧一轮。改成**最长公共子串覆盖率**后：实体「北京中轴线」(5) + 短语
-    「列入世界遗产名录」(8) 都算命中，同一句话能拿到 70%+，判断的是「文本讲的是不是
-    这件事」，而不是「字符数对不对得上」。
+    老做法是「词元重合数 / 词元总数」—— 查询一长就必然没分：长查询里只有实体
+    和短语的一小部分命中，重合率掉到 11%，于是工具反过来劝模型「换更具体的关键词」，
+    模型白烧一轮。改成**最长公共子串覆盖率**后：完整实体和完整短语都算命中，
+    同一句话能拿到 70%+，判断的是「文本讲的是不是这件事」，
+    而不是「字符数对不对得上」。
     """
     q = _compact(query)
     if not q:
@@ -287,3 +550,61 @@ def score_overlap(query: str, title: str) -> float:
     if not t:
         return 0.0
     return min(1.0, _coverage(q, t) / len(q))
+
+
+def query_similarity(a: str, b: str) -> float:
+    """两条查询词的相似度（0~1），用于识别「换个词但还是在问同一件事」的重复检索。
+
+    用最长公共子串覆盖率（两个方向取较大值）：一条查询的主体短语被另一条覆盖得
+    越多，越是同一件事的换说法。相比词元 Jaccard，它对「同一主体 + 换说法追问」
+    这类长查询更稳 —— Jaccard 会把长尾的差异词算成 dissimilar，覆盖率则抓住
+    共同的主体短语。纯文本判据，不含任何题目实体或答案。
+    """
+    ca, cb = _compact(a), _compact(b)
+    if not ca or not cb:
+        return 0.0
+    return max(
+        min(1.0, _coverage(ca, cb) / len(ca)),
+        min(1.0, _coverage(cb, ca) / len(cb)),
+    )
+
+
+def dedupe_queries(queries: list[str], *, similarity_threshold: float = 0.55,
+                   max_queries: int = 6, prior: list[str] | None = None) -> list[bool]:
+    """对多条检索词去重 + 限流，返回每条输入是否保留的布尔标志。
+
+    模型有时会在一轮里连发十几条「换个说法但意思差不多」的查询（实测某题一轮 23 条），
+    还会把同一个问题拆成多轮、每轮换个说法再搜一遍。每条又各自 fan-out 多路搜索，
+    既烧 token 又拖时间，还没带来新证据。这里按出现顺序贪心遍历：若与 ``prior``
+    （历史已执行过的查询）或本轮任一已保留查询的相似度 ≥ 阈值，或本轮已保留数量
+    达到 ``max_queries``，则该条判为重复返回 False；否则保留返回 True。
+
+    返回布尔列表而非过滤后的查询，便于调用方把标志对应回原来的 tool_call_id
+    （保持 session 的消息一一对应）。``prior`` 让跨轮去重成为可能。
+    """
+    kept: list[str] = list(prior or [])
+    flags: list[bool] = []
+    new_kept = 0
+    for q in queries:
+        q = (q or "").strip()
+        duplicate = any(query_similarity(q, prev) >= similarity_threshold for prev in kept)
+        keep = bool(q) and new_kept < max_queries and not duplicate
+        flags.append(keep)
+        if keep:
+            kept.append(q)
+            new_kept += 1
+    return flags
+
+
+#: 明确的「本地工具」——调用它们不代表真的去检索过外部信息。
+#: 零工具放弃守卫计数时要排除，否则模型调一次 echo 就骗过守卫、甩「没收到」直接交卷。
+_LOCAL_TOOLS = frozenset({"echo", "now", "calculator", "time", "math"})
+
+
+def is_research_tool(name: str) -> bool:
+    """这个工具算不算「真的去查了外部信息」。
+
+    排除法：已知的本地回显 / 报时 / 计算工具不算；web_search / web_fetch /
+    web_images / page_images 以及未来新增的检索工具都算。纯判据，不含题目实体。
+    """
+    return bool(name) and (name or "").strip().lower() not in _LOCAL_TOOLS

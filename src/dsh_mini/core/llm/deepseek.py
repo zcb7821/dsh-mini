@@ -38,8 +38,13 @@ class DeepSeekModel:
         self.name = model or os.getenv("DSH_MIN_MODEL") or DEFAULT_MODEL
         self.temperature = temperature
         self.max_retries = max(0, max_retries)
+        # 某些代理环境的 CA 链不完整（自建根 CA 没进 bundle），TLS 会报
+        # CERTIFICATE_VERIFY_FAILED。评测平台注入的是完整 CA，默认严格校验不动；
+        # 只在显式设 DSH_TLS_INSECURE=1 时放宽，供本地自测 / 特殊代理排障。
+        insecure = os.getenv("DSH_TLS_INSECURE", "").strip() in ("1", "true", "yes")
         self._client = httpx.Client(
             timeout=timeout,
+            verify=False if insecure else True,
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
@@ -51,11 +56,13 @@ class DeepSeekModel:
         self,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         payload: dict[str, Any] = {
             "model": self.name,
             "messages": list(messages),
-            "temperature": self.temperature,
+            # 单次覆盖：工具决策用默认温度（探索），最终作答传低温（确定）。
+            "temperature": self.temperature if temperature is None else temperature,
             "stream": False,
         }
         if tools:
