@@ -30,6 +30,8 @@ __all__ = [
     "pdf_to_text",
     "recover_dynamic_text",
     "select_excerpt",
+    "_pdf_image_fallback",
+    "_render_fallback",
 ]
 
 
@@ -325,6 +327,10 @@ def _fetch_once(client: httpx.Client, url: str, max_chars: int, ua: str, focus: 
     if looks_like_pdf(content_type, str(response.url), response.content[:8]):
         body = pdf_to_text(response.content, max_chars, focus=focus)
         if not body:
+            # 文字层是空的：先试扫描件读图兜底，仍不行才给「改搜摘要」的提示。
+            scanned = _pdf_image_fallback(response.content)
+            if scanned:
+                return "ok", (str(response.url), f"URL: {response.url}\n\n{scanned}")
             return "pdf-fail", _PDF_FAILED_HINT.format(url=url, topic=url.split("//")[-1].split("?")[0][:80])
         return "ok", (str(response.url), f"URL: {response.url}\n\n[PDF 正文]\n{body}")
     if "html" not in content_type and "text" not in content_type and content_type:
@@ -345,6 +351,79 @@ def _fetch_once(client: httpx.Client, url: str, max_chars: int, ua: str, focus: 
             "是 JS 动态渲染的空壳页）。正文可能在转载页里。"
         )
     return "ok", (str(response.url), body)
+
+
+def _render_fallback(url: str, via: str) -> str:
+    """静态 HTML 是空壳页时，用无头浏览器渲染页面，抽正文 / 截图读图兜底。
+
+    问答社区主页、数据面板、SPA 的正文靠 JS 异步渲染，``extract_text`` 抽出来是
+    空的。这里真正执行 JS 渲染后：优先取渲染后的 DOM 文本；文本仍少但截到了图
+    且注入了视觉读图函数，就截图发给模型读。两者都没有则返回空串，由调用方
+    走搜索降级。
+    """
+    from .render import RenderResult, render_page, vision_available, _vision
+
+    result: RenderResult = render_page(url)
+    if not result.ok:
+        return ""
+    # 优先用渲染后的 DOM 文本：比截图读图更省 token，也更快。
+    # 渲染出的正文哪怕只有一句关键信息（如「回答数 1.2 万」）也是有效证据，
+    # 阈值放低到「有实质内容」即可，不必凑满 30 字。
+    text = " ".join((result.text or "").split())
+    meaningful = re.sub(r"\s+", "", text)
+    if len(meaningful) >= 8:
+        note = "（页面正文靠 JS 动态渲染，以下是从无头浏览器渲染后的页面里抽取的文字）\n"
+        return note + text
+    # DOM 文本几乎为空，但截图可用 + 有视觉能力 → 读图
+    if result.image_png and vision_available() and _vision is not None:
+        try:
+            description = _vision(result.image_png)
+            if description and description.strip():
+                return (
+                    "（页面正文靠 JS 动态渲染，且渲染后的文本不足，"
+                    "以下是从渲染截图里读出的内容）\n" + description.strip()
+                )
+        except Exception:  # noqa: BLE001 - 读图失败就走最后的降级
+            pass
+    return ""
+
+
+def _pdf_image_fallback(data: bytes, max_pages: int = 3) -> str:
+    """扫描件 / 图片型 PDF（没有文字层）的读图兜底：把前几页渲染成图交给视觉模型读。
+
+    pypdf 抽文字层对扫描件返回空串，但答案其实「写在」扫描出来的图像里。
+    用 pymupdf(fitz) 把 PDF 页渲染成 PNG，交给注入的视觉读图函数读成文字。
+    缺 fitz / 没注入视觉能力 / 读图失败都返回空串，调用方继续走搜索降级。
+    """
+    from .render import vision_available, _vision
+
+    if not vision_available() or _vision is None:
+        return ""
+    try:
+        import fitz  # pymupdf
+    except ImportError:  # pragma: no cover - 环境里没装 pymupdf
+        return ""
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001 - 损坏的 PDF
+        return ""
+    parts: list[str] = []
+    try:
+        for index in range(min(len(doc), max_pages)):
+            page = doc[index]
+            pix = page.get_pixmap(dpi=140)  # 140dpi 足够 OCR/视觉读清数字，又不撑爆
+            png = pix.tobytes("png")
+            try:
+                text = _vision(png)
+            except Exception:  # noqa: BLE001
+                continue
+            if text and text.strip():
+                parts.append(f"第 {index + 1} 页：{text.strip()}")
+    finally:
+        doc.close()
+    if not parts:
+        return ""
+    return "（该 PDF 是扫描件/图片型，无文字层；以下是从渲染出的页面图像里读出的内容）\n" + "\n".join(parts)
 
 
 def _search_fallback(search_client: httpx.Client, url: str, via: str) -> str:
@@ -420,6 +499,15 @@ def fetch_page(
                 except Exception:  # noqa: BLE001 - 图片是增强，失败不影响正文
                     pass
             return text
+        # 空壳页（JS 动态渲染）：静态 HTML 里没正文，先试无头浏览器渲染兜底。
+        # 渲染成功（拿到 DOM 文本或读图结果）就立即返回，不再换 UA 空转。
+        if kind == "shell":
+            rendered = _render_fallback(url, via)
+            if rendered:
+                return f"URL: {url}\n\n{rendered}"
+            if not first_hint:
+                first_hint = f"[{kind}] {payload}"
+            continue
         if not first_hint:
             first_hint = f"[{kind}] {payload}"
         # 内容类型不支持是确定性错误，换 UA 也无意义，按原契约抛错
@@ -474,6 +562,8 @@ class WebFetchPlugin(Plugin):
             description=(
                 "抓取网页正文（去脚本/导航）；PDF 直接抽文字层，页数多时按 via 节选相关段落。"
                 "遇到知乎/雪球等反爬站会自动换 UA 重试，仍失败会自动改用搜索摘要作答。"
+                "动态页面（正文靠 JS 渲染）会自动用无头浏览器渲染后抽取文字；"
+                "扫描件 PDF（无文字层）会自动渲染成图读内容。"
                 "via 填「这页想查什么」：正文过长时用它选最相关的段落，抓取失败时还用于降级搜索。"
                 "需要页面配图时把 include_images 设为 true。"
             ),

@@ -997,3 +997,81 @@ def test_search_fanout_falls_back_to_short_query(monkeypatch):
     assert "短词结果" in out
     assert "兜底重试" in out
     assert len(calls) >= 2, "原查询失败后应触发短词兜底"
+
+
+# ------------------------------------------------------- 渲染 / 读图兜底
+def test_render_fallback_uses_dom_text_when_available(monkeypatch):
+    """动态空壳页：渲染后 DOM 文本够多就直接用它，不依赖读图。"""
+    from dsh_mini.plugins import render as render_mod
+    from dsh_mini.plugins.web_fetch import _render_fallback
+
+    monkeypatch.setattr(
+        render_mod, "render_page",
+        lambda url: render_mod.RenderResult(text="这里是 JS 渲染出来的正文，含关键数字 12345 人", ok=True),
+    )
+    # 不注入 vision：渲染文本路径不该碰读图
+    monkeypatch.setattr(render_mod, "_vision", None)
+
+    out = _render_fallback("https://example.com/spa", "某主体的回答数")
+    assert "12345" in out
+    assert "JS 动态渲染" in out
+
+
+def test_render_fallback_reads_image_when_dom_text_sparse(monkeypatch):
+    """DOM 文本不足但截到图 + 注入了视觉函数 → 走读图路径。"""
+    from dsh_mini.plugins import render as render_mod
+    from dsh_mini.plugins.web_fetch import _render_fallback
+
+    monkeypatch.setattr(
+        render_mod, "render_page",
+        lambda url: render_mod.RenderResult(text="", image_png=b"\x89PNGfake", ok=True),
+    )
+    monkeypatch.setattr(render_mod, "_vision", lambda png: "截图读出的数字：回答 1.2 万个")
+    monkeypatch.setattr(render_mod, "vision_available", lambda: True)
+
+    out = _render_fallback("https://example.com/spa", "某主体的回答数")
+    assert "1.2 万" in out
+    assert "截图" in out
+
+
+def test_render_fallback_returns_empty_when_unavailable(monkeypatch):
+    """渲染不可用（没装浏览器 / 起不来）时返回空串，由调用方走搜索降级。"""
+    from dsh_mini.plugins import render as render_mod
+    from dsh_mini.plugins.web_fetch import _render_fallback
+
+    monkeypatch.setattr(
+        render_mod, "render_page",
+        lambda url: render_mod.RenderResult(ok=False, hint="未安装 Playwright"),
+    )
+    assert _render_fallback("https://example.com", "") == ""
+
+
+def test_pdf_image_fallback_requires_vision(monkeypatch):
+    """没注入视觉函数时，扫描 PDF 读图兜底直接返回空串（不误用 pymupdf 渲染）。"""
+    from dsh_mini.plugins import render as render_mod
+    from dsh_mini.plugins.web_fetch import _pdf_image_fallback
+
+    monkeypatch.setattr(render_mod, "_vision", None)
+    assert _pdf_image_fallback(b"%PDF-1.4 fake") == ""
+
+
+def test_fetch_page_shell_triggers_render_fallback(monkeypatch):
+    """静态抓取判定为空壳页时，应尝试渲染兜底并返回渲染结果。"""
+    from dsh_mini.plugins import render as render_mod
+    from dsh_mini.plugins.web_fetch import fetch_page
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # 空壳页：几乎没有正文，但有多个 script（JS 动态渲染的特征）
+        html = "<html><body><script>var a=1;</script><script>var b=2;</script></body></html>"
+        return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+
+    monkeypatch.setattr(
+        render_mod, "render_page",
+        lambda url: render_mod.RenderResult(text="渲染后正文：回答数 999 个", ok=True),
+    )
+    monkeypatch.setattr(render_mod, "_vision", None)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    out = fetch_page(client, "https://example.com/spa")
+    assert "999" in out
+    assert "渲染" in out

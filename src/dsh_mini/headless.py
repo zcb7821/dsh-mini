@@ -457,6 +457,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_steps=_positive_int(options["max_steps"], 12),
             budget_seconds=_positive_float(options["budget"], 150.0),
         )
+        # 动态页面 / 扫描 PDF 的「读图」能力：把渲染截图交给平台模型读成文字。
+        # 注入到 render 模块的模块级变量，web_fetch 在工具调用时按需使用；
+        # 离线 / 无视觉能力时不注入，web_fetch 自动走原有搜索降级，不影响正常题。
+        if not options["offline"]:
+            try:
+                from .plugins.render import set_vision
+
+                def _read_image(png: bytes) -> str:
+                    encoded = base64.b64encode(png).decode("ascii")
+                    content = [
+                        {
+                            "type": "text",
+                            "text": "请把这张图里能看到的文字逐字读出来（保留数字、单位、年份和人名），"
+                            "说明它是什么类型的页面（问答主页/公告/数据表格等）。"
+                            "只描述图里出现的内容，不要补充图外知识，不要回答问题。",
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+                    ]
+                    response = llm.chat([{"role": "user", "content": content}])
+                    return (getattr(response, "content", "") or "").strip()
+
+                set_vision(_read_image)
+            except Exception:  # noqa: BLE001 - 视觉注入失败只禁用读图，不影响主流程
+                set_vision(None)
         # 评测路径开收尾并行采样：两次不同温度并发作答取共识，token 增多但时间≈单次。
         # 仅当平台下发的模型网关支持并发；失败会由 _final_answer 内部降级处理。
         agent.parallel_final = True
