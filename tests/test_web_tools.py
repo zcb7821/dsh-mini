@@ -180,6 +180,21 @@ TOUTIAO_HTML = """
 def make_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
+
+@pytest.fixture(autouse=True)
+def _no_real_rendering(monkeypatch):
+    """默认把无头浏览器渲染 mock 成「不可用」，避免测试真的去启动 Edge。
+
+    需要验证渲染兜底的测试会各自 mock render_page 覆盖此默认。
+    """
+    from dsh_mini.plugins import render as render_mod
+
+    def _unavailable(url, wait_ms=2500):
+        return render_mod.RenderResult(ok=False, hint="测试环境未启用渲染")
+
+    monkeypatch.setattr(render_mod, "render_page", _unavailable)
+    yield
+
 # --------------------------------------------------------------------- parsing
 def test_parse_ddg_html_unwraps_redirect_and_respects_limit():
     hits = parse_ddg_html(DDG_HTML, limit=1)

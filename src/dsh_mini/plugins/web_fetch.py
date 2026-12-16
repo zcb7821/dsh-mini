@@ -237,15 +237,67 @@ def recover_dynamic_text(html: str, limit: int = 3000) -> str:
     return "\n".join(chunks)[:limit]
 
 
+def _looks_mojibake(text: str) -> bool:
+    """判断一段文本是不是「中文乱码」（CID 子集字体未映射导致的假文字）。
+
+    港交所 / 巨潮的公告常用内嵌子集字体，pypdf 抽出来是 `ɪ̹ක˕` 这类
+    稀见符号而非正常汉字。判据：中文类字符占比极低，却有大量私用区 / 组合
+    变音 / 生僻符号。纯数字 + ASCII 的表不算乱码（那些照常可用）。
+    """
+    if not text:
+        return False
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    letters = sum(1 for ch in text if ch.isalpha())
+    if cjk > 0:
+        # 有正常汉字就不是乱码
+        return False
+    if letters == 0:
+        # 没有字母（纯数字/符号/空白）→ 不是乱码，只是没文字
+        return False
+    # 有字母却几乎没有汉字：若是中文 PDF，多半是 CID 乱码
+    return True
+
+
+def _extract_pdf_fitz(data: bytes, max_pages: int) -> str:
+    """用 pymupdf(fitz) 抽 PDF 文字层，对 CID 子集字体中文更友好。失败返回空串。"""
+    try:
+        import pymupdf  # noqa: F401 - 延迟导入，避免强依赖
+
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        chunks = []
+        for page in list(doc)[:max_pages]:
+            chunks.append(page.get_text() or "")
+        doc.close()
+    except Exception:  # noqa: BLE001 - fitz 不可用就退回 pypdf
+        return ""
+    return "\n".join(chunks)
+
+
 def pdf_to_text(
     data: bytes, max_chars: int = 6000, max_pages: int = _PDF_MAX_PAGES, focus: str = ""
 ) -> str:
     """抽 PDF 正文并返回给模型的文本。
 
+    优先用 pymupdf(fitz) 抽文字层——它对港交所/巨潮公告常用的内嵌子集字体
+    （CID）中文提取更准，pypdf 抽这类 PDF 会乱码。fitz 不可用或抽出来是乱码
+    时退回 pypdf；两者都拿不到就返回空串，交给调用方走「扫描件读图」兜底。
+
     关键数字常在附注 / 表格分页里，所以多读几页（上限 ``max_pages``），
-    超过 ``max_chars`` 时按 ``focus``（这页想查什么）节选最相关的段落，
-    而不是只留前几页的开头。依赖 pypdf，缺依赖或解析失败都返回空串。
+    超过 ``max_chars`` 时按 ``focus``（这页想查什么）节选最相关的段落。
     """
+    text = _extract_pdf_fitz(data, max_pages)
+    if not text or _looks_mojibake(text):
+        # fitz 没抽到或仍是乱码：退回 pypdf 再试一次
+        text = _extract_pdf_pypdf(data, max_pages)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    text = "\n".join(line for line in lines if line)
+    if not text:
+        return ""
+    return select_excerpt(text, focus, max_chars)
+
+
+def _extract_pdf_pypdf(data: bytes, max_pages: int) -> str:
+    """用 pypdf 抽 PDF 文字层（fitz 的后备）。失败返回空串。"""
     try:
         from pypdf import PdfReader
     except ImportError:  # pragma: no cover - 环境里没装 pypdf
@@ -262,11 +314,7 @@ def pdf_to_text(
             chunks.append(page.extract_text() or "")
     except Exception:  # noqa: BLE001 - 损坏的 PDF 不该让工具崩
         return ""
-    lines = [" ".join(line.split()) for line in "\n".join(chunks).splitlines()]
-    text = "\n".join(line for line in lines if line)
-    if not text:
-        return ""
-    return select_excerpt(text, focus, max_chars)
+    return "\n".join(chunks)
 
 
 def extract_text(html: str, max_chars: int = 6000, focus: str = "") -> str:
@@ -486,6 +534,7 @@ def fetch_page(
         raise ValueError("url 必须以 http:// 或 https:// 开头")
 
     first_hint = ""
+    rendered_once = False  # 渲染兜底只试一次，避免每个 UA 都重启浏览器浪费几秒
     for ua in (USER_AGENT, *_FALLBACK_UAS):
         kind, payload = _fetch_once(client, url, max_chars, ua, focus=via)
         if kind == "ok":
@@ -499,15 +548,14 @@ def fetch_page(
                 except Exception:  # noqa: BLE001 - 图片是增强，失败不影响正文
                     pass
             return text
-        # 空壳页（JS 动态渲染）：静态 HTML 里没正文，先试无头浏览器渲染兜底。
-        # 渲染成功（拿到 DOM 文本或读图结果）就立即返回，不再换 UA 空转。
-        if kind == "shell":
+        # 空壳页（JS 动态渲染）或 403/验证码（反爬）：纯 HTTP 拿不到正文，改用
+        # 无头浏览器渲染兜底——它带真实浏览器指纹，常能绕过知乎/雪球这类 403。
+        # 渲染成功（拿到 DOM 文本或读图结果）就立即返回；渲染只试一次，失败仍换 UA。
+        if kind in ("shell", "status", "captcha") and not rendered_once:
+            rendered_once = True
             rendered = _render_fallback(url, via)
             if rendered:
                 return f"URL: {url}\n\n{rendered}"
-            if not first_hint:
-                first_hint = f"[{kind}] {payload}"
-            continue
         if not first_hint:
             first_hint = f"[{kind}] {payload}"
         # 内容类型不支持是确定性错误，换 UA 也无意义，按原契约抛错

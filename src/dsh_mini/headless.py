@@ -400,6 +400,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         err.print("[red]没有拿到题目：既没有 prompt/位置参数，标准输入也是空的。[/red]")
         return 2
 
+    # 临时探测：DSH_PROBE_INPUT=<文件路径> 时，把平台下发的原始输入（argv 题目 +
+    # stdin 全文 + 相关环境变量）原样落盘，用于确认「图片附件到底以什么形式下发」。
+    probe = os.environ.get("DSH_PROBE_INPUT")
+    if probe:
+        try:
+            stdin_raw = ""
+            try:
+                buf = getattr(sys.stdin, "buffer", None)
+                stdin_raw = buf.read().decode("utf-8", "replace") if buf else sys.stdin.read()
+            except Exception:  # noqa: BLE001
+                stdin_raw = ""
+            env_keys = [k for k in os.environ if any(t in k.lower() for t in ("agent", "hb", "bench", "asset", "image", "ticket", "fixture", "task", "ws"))]
+            env_snap = {k: os.environ[k][:200] for k in env_keys}
+            # 平台可能把附件图片放在 agent 的 cwd（或父目录）里，一并列出文件名和大小
+            cwd_files = []
+            for base in (Path.cwd(), Path.cwd().parent):
+                try:
+                    for p in sorted(base.rglob("*")):
+                        if p.is_file():
+                            try:
+                                cwd_files.append((str(p), p.stat().st_size))
+                            except OSError:
+                                cwd_files.append((str(p), -1))
+                except OSError:
+                    continue
+                if len(cwd_files) > 200:
+                    break
+            Path(probe).write_text(
+                json.dumps(
+                    {
+                        "argv_question": question,
+                        "argv_all": raw,
+                        "stdin_raw": stdin_raw[:5000],
+                        "env_snap": env_snap,
+                        "cwd": str(Path.cwd()),
+                        "cwd_files": cwd_files[:200],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001 - 探测失败不影响评测
+            pass
+
     try:
         preset = get_preset(str(options["preset"]))
     except ValueError as exc:
