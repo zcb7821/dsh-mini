@@ -30,3 +30,27 @@ _tmp_docx/
 # 评测入口的 exe 由 run-agent.cmd 用 csc.exe 现编，不入库（见 scripts/agent_launcher.cs）
 run-agent.exe
 
+# 本地研究 / 评测产物（不提交）
+_research/
+_practice_runs/
+_run_*/
+_tools/
+attachments/
+_browser_profiles/
+submit/
+selftest_out/
+docs/final2024_*
+docs/golden_*
+docs/practice_*
+_app.js
+_bench_app.js
+_bench_review.js
+_docs_agent.json
+_preflight_test.json
+probe_input.json
+hb_preflight_probe.jsonl
+batch_selftest.py
+demo-*
+测试启动.cmd
+_research_candidate_q8.png
+probe-agent*.cmd

@@ -656,8 +656,14 @@ def test_remember_flags_reworded_repeat_but_not_a_new_angle():
     assert _remember(issued, "OSIRIS-REx 8:52 MDT Utah") is None
 
 
-def test_web_search_tool_serves_repeat_from_cache_without_request():
-    """工具层重复查询不再发请求：直接把上次结果和「换角度」的提示回灌。"""
+def test_web_search_tool_serves_repeat_from_cache_without_request(monkeypatch):
+    """工具层重复查询不再发请求：直接把上次结果和「换角度」的提示回灌。
+
+    本用例用 mock client 断言「只发一次请求」，因此要隔离本机 .env 里可能存在的
+    付费搜索 key，否则插件会额外并发 Tavily/Serper，请求数不再是 1。
+    """
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
     requests: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -860,7 +866,7 @@ def test_research_preset_tunes_fetch_and_search_config():
 
     assert research.config_for("web_fetch")["max_chars"] == 12000
     assert research.config_for("web_search")["limit"] == 8
-    assert {"session", "builtin_tools", "web_search", "web_fetch", "web_images"} == set(
+    assert {"session", "builtin_tools", "web_search", "web_fetch", "web_images", "web_firecrawl"} == set(
         research.plugins
     )
 

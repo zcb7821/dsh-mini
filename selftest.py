@@ -66,16 +66,19 @@ def agent_env() -> dict[str, str]:
     return env
 
 
-def run_one(q: dict, quick: bool, python: str) -> Result:
+def run_one(q: dict, quick: bool, python: str, core: str = "") -> Result:
     r = Result(id=q["id"], title=q["title"], question=q["question"],
                expect=q["expect"], category=q["category"], note=q["note"])
     max_steps = 3 if quick else 8
     cmd = [python, "-m", "dsh_mini", "ask", q["question"],
            "--preset", "web", "--max-steps", str(max_steps)]
+    env = agent_env()
+    if core:
+        env["DSH_AGENT_CORE"] = core
     t0 = time.time()
     try:
         proc = subprocess.run(
-            cmd, env=agent_env(), cwd=str(PROJECT_ROOT),
+            cmd, env=env, cwd=str(PROJECT_ROOT),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=300,
         )
@@ -115,10 +118,13 @@ def main() -> int:
     ap.add_argument("--only", type=str, default="", help="只跑指定编号，逗号分隔，支持 1-10 区间")
     ap.add_argument("--cat", type=str, default="", help="只跑某类题型：fact/precise/source/fresh/multi/conflict")
     ap.add_argument("--skip-fact", action="store_true", help="跳过基础事实题")
+    ap.add_argument("--hard", action="store_true", help="只跑冷门高难度题（difficulty=hard）")
     ap.add_argument("--quick", action="store_true", help="max-steps 减半冒烟")
     ap.add_argument("--dump", type=str, default="", help="留档目录")
     ap.add_argument("--resume", type=str, default="", help="跳过已有结果的 JSON（断点续跑）")
     ap.add_argument("--python", type=str, default="", help="python 解释器路径")
+    ap.add_argument("--core", type=str, default="",
+                    help="核心实现：空=agent_loop(v1)；v2/pipeline=五阶段流水线")
     args = ap.parse_args()
 
     python = args.python or os.environ.get("DSH_TEST_PYTHON") or sys.executable
@@ -132,6 +138,8 @@ def main() -> int:
         questions = [q for q in questions if q["category"] == args.cat]
     if args.skip_fact:
         questions = [q for q in questions if q["category"] != "fact"]
+    if args.hard:
+        questions = [q for q in questions if q.get("difficulty") == "hard"]
     if only_ids:
         questions = [q for q in questions if q["id"] in only_ids]
 
@@ -146,12 +154,12 @@ def main() -> int:
             pass
 
     print(f"[自测] python={python}")
-    print(f"[自测] 题目数={len(questions)}  quick={args.quick}\n")
+    print(f"[自测] core={args.core or 'v1(agent_loop)'}  题目数={len(questions)}  quick={args.quick}\n")
 
     results: list[Result] = []
     for i, q in enumerate(questions, 1):
         print(f"--- [{i}/{len(questions)}] #{q['id']} [{q['category']}] {q['title']} ---")
-        r = run_one(q, args.quick, python)
+        r = run_one(q, args.quick, python, args.core)
         results.append(r)
         mark = "✅" if r.passed else "❌"
         print(f"  {mark} {r.elapsed:.1f}s 命中={r.matched}")
@@ -186,7 +194,8 @@ def main() -> int:
         out.write_text(json.dumps(
             [{"id": r.id, "title": r.title, "category": r.category,
               "question": r.question, "answer": r.answer, "passed": r.passed,
-              "matched": r.matched, "elapsed": r.elapsed} for r in results],
+              "matched": r.matched, "elapsed": r.elapsed,
+              "core": args.core or "v1"} for r in results],
             ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n[自测] 结果留档: {out}")
 

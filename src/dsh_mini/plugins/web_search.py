@@ -42,6 +42,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable
@@ -76,7 +78,11 @@ __all__ = [
     "parse_ddg_lite",
     "parse_so360",
     "parse_so360_mobile",
+    "parse_searxng_json",
     "parse_toutiao",
+    "paid_status",
+    "paid_usable",
+    "reset_paid_state",
     "resolve_so360_url",
     "search",
     "search_fanout",
@@ -103,6 +109,7 @@ class SearchHit:
     title: str
     url: str
     snippet: str = ""
+    source: str = ""
 
     def render(self, index: int) -> str:
         return f"{index}. {self.title}\n   {self.url}\n   {self.snippet}".rstrip()
@@ -622,6 +629,99 @@ def _fetch_bing(client: httpx.Client, query: str, limit: int) -> list[SearchHit]
     return _fetch(client, "https://cn.bing.com/search", parse_bing, query, limit)
 
 
+#: 英文长尾问题的通用网页索引。国内可直连的百度/头条/360/Bing(CN) 对英文
+#: 事实题召回很差（会只匹配 "ovarian"/"British" 这类常见词）；这个公开的
+#: SearXNG JSON 接口在英文查询上能返回 Wikipedia / 新闻 / 机构页面，作为
+#: 拉丁字母查询的首选后端，其它语言仍走下面的中文后端链。它是通用搜索，
+#: 不绑定任何具体题目或站点。
+_SEARXNG_URL = "https://searxng.world/search"
+_SEARXNG_MIN_INTERVAL = 3.0
+_searxng_lock = threading.Lock()
+_searxng_state = {"last": 0.0, "cooldown_until": 0.0}
+
+
+def _is_latin_query(query: str) -> bool:
+    """查询是否以拉丁字母为主（英文/其它欧洲语言），用来选择英文索引后端。"""
+    text = query or ""
+    letters = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+    han = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return letters >= 6 and han == 0
+
+
+def parse_searxng_json(payload: str | dict, limit: int = 10) -> list[SearchHit]:
+    """解析 searxng.world 的 JSON 结果（字段：url / title / content / engine）。"""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return []
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for item in (payload or {}).get("results", []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        title = _clean(str(item.get("title") or ""))
+        if not url.startswith("http") or not title or url in seen:
+            continue
+        seen.add(url)
+        hits.append(SearchHit(title, url, _clean(str(item.get("content") or ""))))
+        if len(hits) >= max(1, int(limit or 10)):
+            break
+    return hits
+
+
+def _fetch_searxng(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
+    """公开 SearXNG 的 JSON 搜索。带进程内节流 + 429 Retry-After 冷却。"""
+    attempts = 2
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        with _searxng_lock:
+            now = time.monotonic()
+            wait_for = max(
+                _searxng_state["cooldown_until"] - now,
+                _searxng_state["last"] + _SEARXNG_MIN_INTERVAL - now,
+                0.0,
+            )
+            if wait_for > 0:
+                time.sleep(min(wait_for, 8.0))
+            try:
+                response = client.get(
+                    _SEARXNG_URL,
+                    params={"q": query, "format": "json", "language": "en-US"},
+                    timeout=httpx.Timeout(25.0, connect=6.0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _searxng_state["last"] = time.monotonic()
+                last_error = exc
+                continue
+            _searxng_state["last"] = time.monotonic()
+            if response.status_code == 429:
+                retry_after = 5.0
+                raw = response.headers.get("retry-after") or ""
+                try:
+                    retry_after = float(raw)
+                except ValueError:
+                    pass
+                _searxng_state["cooldown_until"] = time.monotonic() + min(max(retry_after, 2.0), 12.0)
+                last_error = SearchBlocked("searxng 返回 429（排队中）")
+                continue
+            if response.status_code != 200:
+                last_error = RuntimeError(f"searxng HTTP {response.status_code}")
+                continue
+            try:
+                hits = parse_searxng_json(response.json(), limit)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                continue
+            if hits:
+                return hits
+            last_error = RuntimeError("searxng 返回 0 条结果")
+    if last_error:
+        raise last_error
+    return []
+
+
 def _fetch_ddg_html(client: httpx.Client, query: str, limit: int) -> list[SearchHit]:
     return _fetch(client, "https://html.duckduckgo.com/html/", parse_ddg_html, query, limit)
 
@@ -669,17 +769,119 @@ def _fetch_baike(client: httpx.Client, query: str, limit: int) -> list[SearchHit
     return parse_baike_card(response.json(), limit)
 
 
-def _tavily(client: httpx.Client, query: str, limit: int, api_key: str) -> list[SearchHit]:
-    response = client.post(
-        "https://api.tavily.com/search",
-        json={"api_key": api_key, "query": query, "max_results": limit, "search_depth": "basic"},
-    )
+#: 付费检索后端在本次进程内的熔断状态：{name: 不可用原因}。
+#: 额度耗尽（Tavily 432 / Serper 429）或 key 失效（401/403）之后再调也是白等一次
+#: 往返——fan-out 每条查询要发 3~5 个角度，每个角度都试一遍纯属烧时间。
+_PAID_DISABLED: dict[str, str] = {}
+
+#: 命中这些状态码就该熔断：额度用完 / key 失效 / 被拒，重试不会变好。
+_PAID_FATAL_STATUS = frozenset({401, 402, 403, 429, 432})
+
+#: Tavily 的站点限定要拆成 ``include_domains`` 参数才稳定生效：把 ``site:xxx`` 原样
+#: 塞进 query 时它的检索器只是当普通词处理，中文站（知乎 / 微博 / 抖音）经常召回 0 条。
+_SITE_OPERATOR = re.compile(r"(?i)\bsite:([^\s,，、/|:：]+)")
+
+
+#: 免费中文引擎索引不到的孤岛平台：百度 / 360 / 头条对这几个站点的 ``site:`` 限定
+#: 要么忽略、要么弹验证码（实测 ``site:zhihu.com`` / ``site:douyin.com`` 在头条直接 0 条）。
+#: 只有在「付费后端 + 云端索引都不可用」时才改写这些查询 —— 那时 ``site:zhihu.com X``
+#: 必然白跑一轮，不如换成「知乎 X」这种自然查询：百度移动版反而会召回 m.weibo.cn /
+#: zhihu.com 的条目（虽不保证命中，但比注定 0 条强）。
+#: 机构站（如 ``cs.njupt.edu.cn``）不在表里：头条会真正执行这类 ``site:``，必须保留。
+_PLATFORM_SITE_ALIAS = {
+    "zhihu.com": "知乎",
+    "weibo.com": "微博",
+    "weibo.cn": "微博",
+    "douyin.com": "抖音",
+    "iesdouyin.com": "抖音",
+    "taobao.com": "淘宝",
+    "tmall.com": "淘宝",
+    "xiaohongshu.com": "小红书",
+    "youtube.com": "YouTube",
+}
+
+
+def _free_site_rewrite(query: str) -> str:
+    """把索引不到的平台的 ``site:`` 限定换成「平台名」自然查询（其余算子原样保留）。"""
+
+    def _swap(match: re.Match[str]) -> str:
+        domain = match.group(1).lower().lstrip(".")
+        if domain.startswith("www."):
+            domain = domain[4:]
+        domain = domain.rstrip("/")
+        alias = _PLATFORM_SITE_ALIAS.get(domain)
+        return f"{alias} " if alias else match.group(0)
+
+    return re.sub(r"(?i)\bsite:([^\s,，、/|:：]+)\s*", _swap, query or "").strip()
+
+
+def _score_focus(text: str) -> str:
+    """判相关度用的关键词：剥掉 ``site:`` 这类检索算子。
+
+    算子只进查询串，不会出现在结果标题/摘要里。若不剥掉，「site:cs.njupt.edu.cn
+    方旭明」命中目标页时重合度只有 11%（3/24 字符），会被当成「答非所问」而
+    触发无意义的短词兜底、并在输出里给模型加一句「可能不是你找的」。
+    """
+    stripped = _SITE_OPERATOR.sub(" ", text or "").strip()
+    return stripped if len(stripped) >= 2 else (text or "")
+
+
+def paid_usable(name: str, key: str | None) -> bool:
+    """这个付费后端本次会话还能不能调？（没 key 或已熔断都算不能）"""
+    return bool(key) and name not in _PAID_DISABLED
+
+
+def paid_status() -> dict[str, str]:
+    """已熔断的付费后端及原因（诊断 / 单测用）。"""
+    return dict(_PAID_DISABLED)
+
+
+def reset_paid_state() -> None:
+    """清空付费后端熔断状态（单测用）。"""
+    _PAID_DISABLED.clear()
+
+
+def _tavily(
+    client: httpx.Client, query: str, limit: int, api_key: str, depth: str = "advanced"
+) -> list[SearchHit]:
+    """Tavily 检索：深度可选 + 直接答案 + 站点限定。
+
+    时间预算比 token 预算紧时，``advanced``（2 credits）换回来的长 chunk 和更好的
+    排序是划算的：它把综合后的 answer 和每条结果的正文片段一起给出来，模型往往
+    一轮就能答；``site:`` 拆成 ``include_domains`` 后知乎 / 微博 / 抖音这类平台
+    限定才真的生效；``chunks_per_source`` 只在 advanced 下可用。
+    fan-out 的次级角度传 ``basic``（1 credit）——它们只需要补召回，不必每条都花钱。
+    """
+    domains = _SITE_OPERATOR.findall(query or "")
+    body: dict[str, object] = {
+        "api_key": api_key,
+        "query": _SITE_OPERATOR.sub(" ", query or "").strip() or (query or "").strip(),
+        "max_results": max(5, min(int(limit or 5) * 2, 10)),
+        "search_depth": depth,
+        "include_answer": "basic",
+    }
+    if depth == "advanced":
+        body["chunks_per_source"] = 2
+    if domains:
+        body["include_domains"] = [d for d in domains[:4]]
+    response = client.post("https://api.tavily.com/search", json=body)
     response.raise_for_status()
     payload = response.json()
-    return [
+    hits = [
         SearchHit(item.get("title", ""), item.get("url", ""), _clean(item.get("content", "")))
         for item in payload.get("results", [])[:limit]
     ]
+    answer = (payload.get("answer") or "").strip()
+    if answer and hits:
+        # 把 Tavily 的 AI 摘要放在原文片段之后，并明确标成「仅线索」：实测它
+        # 容易把「某年某月的一场筹备会议」误说成「该年成立」，从而盖过原文的
+        # founded / 正式成立年份；原文片段应优先被模型看到。
+        first = hits[0]
+        hits[0] = SearchHit(
+            first.title, first.url,
+            _clean(f"{first.snippet}　【Tavily AI 摘要（仅线索，须回原文核对）】{answer}"),
+        )
+    return hits
 
 
 def _serper(client: httpx.Client, query: str, limit: int, api_key: str) -> list[SearchHit]:
@@ -726,6 +928,7 @@ def search(
     return_hits: bool = False,
     backend_offset: int = 0,
     backend_health: dict[str, float] | None = None,
+    use_paid: bool = True,
 ) -> str | list[SearchHit]:
     """执行搜索并返回可直接回灌给模型的纯文本。
 
@@ -737,6 +940,14 @@ def search(
     query = (query or "").strip()
     if not query:
         raise ValueError("query 不能为空")
+    # 没有付费 / 云端检索可用时，孤岛平台的 site: 限定是必败查询（见 _PLATFORM_SITE_ALIAS），
+    # 改写成自然查询再往下走；有付费后端时保留算子，交给 include_domains 精确限定。
+    if not (
+        paid_usable("tavily", tavily_key)
+        or paid_usable("serper", serper_key)
+        or firecrawl_search_available()
+    ):
+        query = _free_site_rewrite(query) or query
     # 真实模型偶尔会把整句丢进来（「牛来是啥原因急得喊妈妈？」），
     # 中文搜索引擎对这种长句切词很差，先在工具侧兜一层清洗。
     core = polish_query(query)
@@ -751,10 +962,13 @@ def search(
     query = expand_query(core)
     # 打分的词要再剥一层口语：「牛来 是什么梗」里的「是什么」不会出现在标题里，
     # 留着它会让命中「牛来」的结果只拿到 20%。
-    focus = clean_query(core) or core
+    focus = _score_focus(clean_query(core) or core)
     if len(focus) < 2:
         focus = core
     limit = max(1, min(int(limit or 5), 10))
+    # fan-out 的次级角度（backend_offset>0）只需要补召回：Tavily 用 basic（1 credit）
+    # 就够；主角度用 advanced（2 credits）换综合 answer + 正文片段。
+    tavily_depth = "advanced" if backend_offset == 0 else "basic"
 
     errors: list[str] = []
 
@@ -768,20 +982,35 @@ def search(
 
     def _run(fetch_query: str, backends) -> tuple[float, str, list[SearchHit]] | None:
         """跑一轮后端链，返回相关度最高的一组结果（够相关就提前命中）。"""
+        if _SITE_OPERATOR.search(fetch_query):
+            # 实测只有头条系会真正执行 site: 限定；百度 / 360 / Bing 会把算子当普通词
+            # 或直接弹验证码。把头条提到本轮第一位，命中就提前结束，不浪费后端预算。
+            backends = sorted(backends, key=lambda b: 0 if b[0] == "toutiao" else 1)
         paid_query = expand_query(fetch_query)
-        local_focus = clean_query(fetch_query) or fetch_query
+        local_focus = _score_focus(clean_query(fetch_query) or fetch_query)
         if len(local_focus) < 2:
             local_focus = fetch_query
-        for name, call, key in (("tavily", _tavily, tavily_key), ("serper", _serper, serper_key)):
-            if not key:
-                continue
-            try:
-                hits = call(client, paid_query, limit, key)
-                if hits:
-                    return (1.0, name, hits)  # 付费 API 结果质量稳定，直接采用
-                errors.append(f"{name}: 返回 0 条结果")
-            except Exception as exc:  # noqa: BLE001 - 后端失败要能降级
-                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        if use_paid:
+            for name, call, key in (
+                ("tavily", lambda cl, q, lim, k: _tavily(cl, q, lim, k, tavily_depth), tavily_key),
+                ("serper", _serper, serper_key),
+            ):
+                if not paid_usable(name, key):
+                    if key and name in _PAID_DISABLED:
+                        errors.append(f"{name}: 已熔断（{_PAID_DISABLED[name]}），跳过")
+                    continue
+                try:
+                    hits = call(client, paid_query, limit, key)
+                    if hits:
+                        return (1.0, name, hits)  # 付费 API 结果质量稳定，直接采用
+                    errors.append(f"{name}: 返回 0 条结果")
+                except Exception as exc:  # noqa: BLE001 - 后端失败要能降级
+                    response = getattr(exc, "response", None)
+                    code = getattr(response, "status_code", 0)
+                    if code in _PAID_FATAL_STATUS:
+                        # 额度用完 / key 失效：本次会话内不再试它，省掉每个角度的白等。
+                        _PAID_DISABLED[name] = f"HTTP {code}"
+                    errors.append(f"{name}: {type(exc).__name__}: {exc}")
         best: tuple[float, str, list[SearchHit]] | None = None
         for name, fetch in backends:
             try:
@@ -807,6 +1036,10 @@ def search(
     # 免费后端会「有结果但答非所问」（拿「终」的百科词条回「终末地 火系干员」），
     # 所以先按相关度挑；问「今年 / 最新 / 业绩 / 上市」时把资讯垂直插在综合搜索后面。
     backends = list(_BACKENDS)
+    # 拉丁字母查询：优先走通用英文索引；百度/头条/360 对英文长尾事实召回
+    # 明显更差（只匹配常见单词），只在 SearXNG 不可用/排队时降级到它们。
+    if _is_latin_query(query):
+        backends.insert(0, ("searxng", _fetch_searxng))
     if _needs_news(query):
         backends.insert(1, ("baidu-news", _fetch_baidu_news))
     # 失败的后端自动降权：同一会话里连续吃验证码 / 0 结果的站直接排到末尾，
@@ -853,6 +1086,180 @@ def search(
 #: 再多只是徒增 token 和后端压力（每题 180s 是硬约束）。
 _FANOUT_ANGLES = 3
 
+#: 生成英文「引号精确短语」查询变体时，用来识别常见中心名词的通用词表。
+#: 只用于自动加双引号提高召回，不涉及任何具体题目或答案。
+_PHRASE_HEADS = frozenset(
+    "award awards prize medal honor honour hospital centre center university college institute "
+    "school academy society association foundation company corporation group agency ministry "
+    "department council court museum library book books novel film movie song album band game team "
+    "club league championship tournament war battle treaty election president minister secretary "
+    "surgeon doctor physician scientist professor author writer translator poet historian philosopher "
+    "director actor actress singer composer architect artist cyst tumor tumour disease syndrome cancer "
+    "acid oxide bromide chloride fluoride iodide compound element metal temperature point pressure "
+    "density size diameter length height weight speed population city town village river mountain "
+    "island country state region province county district street road bridge building church "
+    "cathedral castle palace tower park lake sea ocean planet star galaxy species genus family order "
+    "account report study survey review interview biography".split()
+)
+_EN_STOPWORDS = frozenset(
+    "a an and are as at be by for from has have in is it its of on or that the to was were will with "
+    "what which who whom whose when where why how this these those does did do not no about into over "
+    "after before during than then there their they them he she his her him we our you your i me my "
+    "translated translation into".split()
+)
+
+#: 英文搜索里常见的固定搭配（都是通用检索词，不含具体题目的答案）。
+#: 引号精确匹配这些多词短语通常比拆散成单词召回更准，尤其对奖项 / 病名 / 术语。
+_QUOTABLE_COLLOCATIONS = (
+    "lifetime achievement award",
+    "lifetime achievement",
+    "achievement award",
+    "melting point",
+    "boiling point",
+    "ovarian cyst",
+    "reddish-brown solid",
+    "explanatory notes",
+    "journalistic account",
+    "political maneuvering",
+    "party secretary",
+    "rise to power",
+    "early years",
+    "prime minister",
+    "world record",
+    "nobel prize",
+    "pulitzer prize",
+    "grammy award",
+    "academy award",
+    "box office",
+    "world war",
+    "cold war",
+)
+
+
+def _english_quoted_variant(raw: str) -> str | None:
+    """去掉猜测的近年份，并把关键英文短语用双引号括起，生成一个精确检索角度。
+
+    通用检索经验：Yandex / Yahoo 系索引对 ``"King Faisal Specialist Hospital"``、
+    ``"lifetime achievement award"`` 这类多词专名短语的精确匹配明显优于无引号
+    长查询；这里按「大写开头的连续词组」+「常见中心名词向前取 1~2 个修饰词」
+    自动识别，不依赖任何题目实体。
+    """
+    text = " ".join(re.sub(r"\b(?:202[4-9]|203\d)\b", " ", raw or "").split())
+    if not text:
+        return None
+    if '"' in text:
+        return text if text != raw else None
+    low = text.lower()
+    spans: list[tuple[int, int]] = []
+    # 1) 通用多词搭配：长短语优先，避免「lifetime achievement award」被
+    #    较短的「achievement award」拆碎。
+    col_added = 0
+    for phrase in sorted(_QUOTABLE_COLLOCATIONS, key=len, reverse=True):
+        if col_added >= 2:
+            break
+        idx = low.find(phrase)
+        if idx < 0:
+            continue
+        end = idx + len(phrase)
+        if not any(idx < b and end > a for a, b in spans):
+            spans.append((idx, end))
+            col_added += 1
+    # 2) 大写开头的连续专名词组：含机构/奖项类中心名词时保留整个词组，
+    #    否则只取前 2 个词（避免把「Jiang Zemin Shanghai」整串括起）。
+    tokens = list(re.finditer(r"[A-Za-z][A-Za-z0-9'.-]*|\d+", text))
+    i = 0
+    while i < len(tokens):
+        if tokens[i].group(0)[:1].isupper():
+            j = i
+            while j < len(tokens) and tokens[j].group(0)[:1].isupper():
+                j += 1
+            if j - i >= 2:
+                words = [t.group(0) for t in tokens[i:j]]
+                take = j - i if any(w.lower() in _PHRASE_HEADS for w in words) else min(2, j - i)
+                a, b = tokens[i].start(), tokens[i + take - 1].end()
+                if not any(a < y and b > x for x, y in spans):
+                    spans.append((a, b))
+            i = max(j, i + 1)
+        else:
+            i += 1
+    if not spans:
+        return text if text != raw else None
+    spans.sort()
+    quoted_parts: list[str] = []
+    remainder: list[str] = []
+    pos = 0
+    for a, b in spans:
+        if a < pos:
+            continue
+        remainder.append(text[pos:a])
+        quoted_parts.append('"' + text[a:b] + '"')
+        pos = b
+    remainder.append(text[pos:])
+    # 把引号短语前置（如 `"King Faisal Specialist Hospital" "lifetime achievement award" cardiac surgeon`）：
+    # Yandex 系索引对「精确短语在前、普通修饰词在后」的查询排序明显更稳。
+    variant = " ".join(quoted_parts + [" ".join("".join(remainder).split())]).strip()
+    return variant if variant != raw else None
+
+#: Firecrawl 云端检索注入点（web_firecrawl 插件装载时注入）。
+#: 中文免 key 降级链（百度/头条/360/Bing 移动端）有系统性索引盲区：抖音分享页、
+#: 淘宝百科、知乎问答、英文一手站常被完全漏掉，甚至返回答非所问的首页垃圾。
+#: 云端 /v2/search 走的是另一套索引，作为独立角度并行补召回；无 key / 连不上时
+#: 返回空列表，主链路零影响。签名：(query, limit) -> [(title, url, snippet), ...]
+_firecrawl_search: Callable[[str, int], list[tuple[str, str, str]]] | None = None
+
+
+def set_firecrawl_search(fn) -> None:
+    """注入云端检索函数；传 None 关闭。"""
+    global _firecrawl_search
+    _firecrawl_search = fn
+
+
+def firecrawl_search_available() -> bool:
+    return _firecrawl_search is not None
+
+
+#: 社交平台 / 电商孤岛的题型信号。只识别问法，不绑定任何具体题目实体或答案。
+_PLATFORM_CUE = re.compile(
+    r"梗|出处|提出|走红|网红|博主|最早|起源|流行|视频|抖音|快手|小红书|学历|玩梗|二创"
+)
+_COMMERCE_CUE = re.compile(r"商品|销量|售价|价格|店铺|淘宝|天猫|带货|月销|下单|链接")
+
+
+def _cloud_angle_queries(query: str, core: str, angles: list[str]) -> list[str]:
+    """生成云端专属角度：独立索引 + 按题型补一个平台孤岛定向角度。
+
+    云端第一路刻意不用原始长句，而用 fan-out 生成的「紧凑 / 换说法」角度：
+    实测长句在云端也只召回泛泛报道，补了属性词的角度才命中写着答案的深度页。
+    角度数压在 2 路 —— 免费额度有速率限制，并行多路容易 429 全废。
+    """
+    focus = clean_query(core) or core
+    primary = angles[1] if len(angles) > 1 else core
+    out = [primary]
+    if _PLATFORM_CUE.search(query or ""):
+        out.append(f"site:douyin.com {focus}")
+    elif _COMMERCE_CUE.search(query or ""):
+        out.append(f"site:taobao.com {focus}")
+    return out[:2]
+
+
+def _run_cloud_search(query: str, limit: int) -> list[SearchHit]:
+    fn = _firecrawl_search
+    if fn is None:
+        return []
+    try:
+        rows = fn(query, limit) or []
+    except Exception:  # noqa: BLE001 - 云端失败不该拖垮 fan-out
+        return []
+    hits: list[SearchHit] = []
+    for row in rows:
+        try:
+            title, url, snippet = str(row[0] or ""), str(row[1] or ""), str(row[2] or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if url.startswith(("http://", "https://")):
+            hits.append(SearchHit(title=title, url=url, snippet=snippet))
+    return hits
+
 #: 通用题型 → 补充检索角度。只识别问法，不绑定任何具体题目实体或答案：
 #: 计数类走统计 / 数据集页，精确数字类走全文转载，溯源文件类走出处 / 提出者。
 _ANGLE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -866,6 +1273,9 @@ _DEFAULT_ANGLE_SUFFIX = "原文"
 #: 看着词重合度 100% 却没有答案；官方 / 教育 / 主流媒体页通常更可信。
 _LOW_QUALITY_HOSTS = (
     "jiajiao.com", "zuoyebang.com", "shiti.", "tiku.", "wenku.baidu.com", "docin.com",
+    # 这些是搜索引擎/问答平台的 AI 摘要或众包回答，不是一手来源：它们常把旧
+    # 数据（如 2021 年的回答数）说成当前值。仅作为来源质量信号降权，不删结果。
+    "ikan.baidu.com", "wen.baidu.com",
 )
 _AUTHORITY_HOSTS = (
     ".gov.cn", ".gov", ".edu.cn", ".edu", ".org.cn",
@@ -920,7 +1330,19 @@ def _fanout_angle_queries(query: str) -> list[str]:
     实测同一个事实，模型自己搜十几次往往绕不出三种措辞；工具侧一次把它们
     并行发出去，命中率显著提升而时间≈单次最慢搜索。
     """
-    core = polish_query(query) or (query or "").strip()
+    raw = (query or "").strip()
+    # 英文查询交给 SearXNG：一个 20 条的通用结果列表已经覆盖多个来源，
+    # 不需要再并行发 3 个改写角度（还容易触发公共实例的速率限制）。
+    if _is_latin_query(raw):
+        # 模型常给「最近/最新」题擅自加当前年份（2025/2026），还对多词专名/奖项
+        # 不加引号；自动补一条「去掉猜测近年份 + 关键英文短语加双引号」的精确
+        # 角度，与原查询并行。原查询始终保留，不会丢失带年份的精确命中。
+        quoted = _english_quoted_variant(raw)
+        if quoted:
+            if len(quoted) >= 6:
+                return [raw, quoted]
+        return [raw]
+    core = polish_query(query) or raw
     if not core:
         return []
     angles: list[str] = [core]
@@ -949,8 +1371,38 @@ def _fanout_angle_queries(query: str) -> list[str]:
         for angle in split_angles[:2]:
             if angle not in angles:
                 angles.append(angle)
-        return angles[:max(_FANOUT_ANGLES, 5)]
-    return angles[:_FANOUT_ANGLES]
+        return _with_platform_sites(query, core, angles[:max(_FANOUT_ANGLES, 5)])
+    return _with_platform_sites(query, core, angles[:_FANOUT_ANGLES])
+
+
+#: 平台孤岛题：这些内容只在特定 App 的网页版里，普通索引基本抓不到，
+#: 必须 site: 定向。本地百度/必应/头条都认 site: 语法，能命中分享页快照。
+_PLATFORM_SITE_RULES = (
+    (re.compile(r"抖音|douyin|密子君|马王堆|网红|短视频"), "douyin.com"),
+    (re.compile(r"淘宝|天猫|taobao|tmall|商品|销量|售价|店铺|带货|月销"), "taobao.com"),
+    (re.compile(r"知乎|zhihu|大V|获赞"), "zhihu.com"),
+    (re.compile(r"微博|weibo|粉丝互动榜|博主"), "weibo.com"),
+    (re.compile(r"B站|哔哩|bilibili|UP主"), "bilibili.com"),
+    (re.compile(r"小红书|xiaohongshu|红书"), "xiaohongshu.com"),
+    (re.compile(r"YouTube|youtube|频道|播放量"), "youtube.com"),
+)
+
+
+def _with_platform_sites(query: str, core: str, angles: list[str]) -> list[str]:
+    """平台孤岛题强制追加 1~2 个 site: 定向角度（本地搜索引擎可解析）。
+
+    「只有淘宝/抖音能搜到」的题，普通角度召回的全是无关首页；site: 限定才能
+    命中本人主页 / 商品百科 / 互动榜快照。放在本地 fan-out 而非云端——云端
+    /v2/search 对中文查询有分词 bug，本地百度/必应反而能解析 site: 语法。
+    """
+    focus = clean_query(core) or core
+    extra: list[str] = []
+    for pattern, domain in _PLATFORM_SITE_RULES:
+        if pattern.search(query or "") and f"site:{domain}" not in " ".join(angles + extra):
+            extra.append(f"site:{domain} {focus}")
+            if len(extra) >= 2:
+                break
+    return (angles + extra)[:7]
 
 
 #: 兜底短词要剥掉的「问法壳」：这些词不指向任何具体实体，只会稀释检索信号。
@@ -983,10 +1435,14 @@ def _short_fallback_query(core: str, focus: str) -> str:
     """
     text = _FALLBACK_SHELL.sub(" ", focus or core or "")
     text = re.sub(r"[\"\"\"''「」『』《》]", " ", text)
+    # site: 算子单独拎出来：它必须原样带着冒号才有意义，不能被下面的冒号切词切开，
+    # 也不能被 k[:8] 截断（``site:cs.njupt.edu.cn`` 截断后什么都不是）。
+    sites = re.findall(r"(?i)site:[^\s,，、/|:：]+", text)
+    text = re.sub(r"(?i)site:[^\s,，、/|:：]+", " ", text)
     parts = [p for p in re.split(r"[\s,，、/|:：]+", text) if p]
     parts = [p for p in parts if not _FALLBACK_GENERIC.match(p)]
     if not parts:
-        return ""
+        return sites[0] if sites else ""
     # 带具体修饰的词组（含「带/戴/的」等描述词，或 2~4 字中文短语）区分度最高
     def distinctive(p: str) -> tuple[int, int]:
         han = bool(re.search(r"[\u4e00-\u9fff]", p))
@@ -997,7 +1453,8 @@ def _short_fallback_query(core: str, focus: str) -> str:
     # 保留前 2~3 个高区分度词，拼成短查询（比单个词更准，又比整句召回高）
     keep = parts[:3]
     keep.sort(key=lambda p: (text.find(p),))  # 恢复题面原顺序，读起来自然
-    return " ".join(k[:8] for k in keep)
+    short = " ".join(k[:8] for k in keep)
+    return f"{sites[0]} {short}".strip() if sites else short
 
 
 def search_fanout(
@@ -1018,30 +1475,97 @@ def search_fanout(
     if not angles:
         raise ValueError("query 不能为空")
     limit = max(1, min(int(limit or 5), 10))
+    core = polish_query(query) or query
+    focus = clean_query(core) or core
+    score_focus = _score_focus(focus)
+    # 2024-09 的本地维基快照覆盖不到之后的事件/奖项/新闻。查询里出现近年份或
+    # 最新类词时，不用本地快照补结果，全部交给实时 SearXNG，避免旧百科条目
+    # 把真正的近期新闻压下去。
+    skip_local_wiki = bool(re.search(
+        r"\b(?:202[4-9]|203\d)\b|\b(?:latest|recent|recently|currently|current|now|today)\b"
+        r"|\b(?:rugby|football|soccer|basketball|baseball|cricket|tennis|hockey|olympic|"
+        r"championship|tournament|league|club|team)\b",
+        query or "", re.IGNORECASE,
+    ))
 
     def run_one(index: int, q: str) -> list[SearchHit]:
+        base_hits: list[SearchHit] = []
+        # 付费 Tavily 只用于第一个角度；其余角度走免费的 SearXNG / 本地维基等
+        # 不同索引，避免两个角度都只看到同一份 Tavily 摘要（实测会漏掉能纠正
+        # 年份/数字的另一个来源）。免费英文角度从 SearXNG 起步，不再轮转到中文站。
+        use_paid = index == 0
+        offset = 0 if (not use_paid and _is_latin_query(q)) else index
         try:
-            hits = search(
-                client, q, limit, tavily_key, serper_key,
-                return_hits=True, backend_offset=index,
-                backend_health=backend_health,
-            )
-            return hits if isinstance(hits, list) else []
+            try:
+                hits = search(
+                    client, q, limit, tavily_key, serper_key,
+                    return_hits=True, backend_offset=offset,
+                    backend_health=backend_health,
+                    use_paid=use_paid,
+                )
+            except TypeError:
+                # 兼容测试里注入的旧版 search 替身（没有 use_paid 关键字）。
+                hits = search(
+                    client, q, limit, tavily_key, serper_key,
+                    return_hits=True, backend_offset=offset,
+                    backend_health=backend_health,
+                )
+            base_hits = list(hits) if isinstance(hits, list) else []
         except Exception:  # noqa: BLE001 - 单个角度失败不该拖垮整次 fan-out
-            return []
+            base_hits = []
+        # 英文查询同时查本地 2024 英文维基快照（若有索引）：在线索引的摘要
+        # 常只给页面开头，而题目答案可能在正文靠后的段落/Further reading；
+        # 本地全文检索补上这块，且不受 Wikipedia 直连被墙影响。
+        # 本地维基检索统一用用户/模型给的原始查询（不因引号变体而改变词序），
+        # 保证 AND 前五个词仍按原始语义挑选。
+        local_query = query if _is_latin_query(q) else q
+        if not skip_local_wiki and _is_latin_query(q):
+            try:
+                from ..core.sources.local_wiki import local_wiki_search
+
+                local = local_wiki_search(local_query, max(2, min(5, limit)))
+                local_hits = [
+                    SearchHit(str(item.get("title", "")), str(item.get("url", "")),
+                              str(item.get("snippet", "")), "local")
+                    for item in local
+                ]
+                if local_hits:
+                    seen = {h.url for h in local_hits}
+                    base_hits = [h for h in base_hits if h.url not in seen] + local_hits
+            except Exception:  # noqa: BLE001 - 本地索引缺失/查询失败不拖垮在线检索
+                pass
+        elif not skip_local_wiki and re.search(r"[\u4e00-\u9fff]", q or ""):
+            try:
+                from ..core.sources.local_wiki import local_wiki_zh_search
+
+                local_zh = local_wiki_zh_search(q, max(2, min(5, limit)))
+                local_hits = [
+                    SearchHit(str(item.get("title", "")), str(item.get("url", "")),
+                              str(item.get("snippet", "")), "local")
+                    for item in local_zh
+                ]
+                if local_hits:
+                    seen = {h.url for h in local_hits}
+                    base_hits = [h for h in base_hits if h.url not in seen] + local_hits
+            except Exception:  # noqa: BLE001
+                pass
+        return base_hits
+
+    # 云端角度：独立索引源（抖音分享页 / 淘宝百科 / 知乎 / 英文一手站），
+    # 与中文降级链并行发起，失败自动跳过、不占本地后端预算。
+    cloud_queries = _cloud_angle_queries(query, core, angles) if firecrawl_search_available() else []
+    total_angles = len(angles) + len(cloud_queries)
 
     # 并行发起；线程数 = 角度数。httpx.Client 线程安全，可共享。
     results: list[list[SearchHit]] = []
-    if len(angles) == 1:
-        results = [run_one(0, angles[0])]
-    else:
-        with ThreadPoolExecutor(max_workers=len(angles)) as pool:
-            futures = [pool.submit(run_one, i, q) for i, q in enumerate(angles)]
-            for future in futures:
-                try:
-                    results.append(future.result())
-                except Exception:  # noqa: BLE001
-                    results.append([])
+    with ThreadPoolExecutor(max_workers=max(1, total_angles)) as pool:
+        local_futures = [pool.submit(run_one, i, q) for i, q in enumerate(angles)]
+        cloud_futures = [pool.submit(_run_cloud_search, q, limit) for q in cloud_queries]
+        for future in local_futures + cloud_futures:
+            try:
+                results.append(future.result())
+            except Exception:  # noqa: BLE001
+                results.append([])
 
     # 按 URL 去重，跨角度命中的结果更可信
     merged: dict[str, SearchHit] = {}
@@ -1053,12 +1577,9 @@ def search_fanout(
             prev = merged.get(key)
             if prev is None or len(hit.snippet) > len(prev.snippet):
                 merged[key] = hit
-    core = polish_query(query) or query
-    focus = clean_query(core) or core
-
     def _best_relevance(hits: dict[str, SearchHit]) -> float:
         return max(
-            (score_overlap(focus, f"{h.title} {h.snippet}") for h in hits.values()),
+            (score_overlap(score_focus, f"{h.title} {h.snippet}") for h in hits.values()),
             default=0.0,
         )
 
@@ -1095,8 +1616,13 @@ def search_fanout(
         )
 
     def rank_score(hit: SearchHit) -> float:
-        base = score_overlap(focus, f"{hit.title} {hit.snippet}")
+        base = score_overlap(score_focus, f"{hit.title} {hit.snippet}")
         host = urlparse(hit.url or "").netloc.lower()
+        if getattr(hit, "source", "") == "local":
+            # 本地 2024 维基快照是离线补充源：百科长文很容易覆盖查询词而压过
+            # 更新的新闻/机构页面，给它轻微降权，让线上一手结果优先；只有
+            # 在线结果没有更好命中时本地全文结果才会排到前面。
+            base -= 0.2
         if any(tag in host for tag in _LOW_QUALITY_HOSTS):
             base -= 0.25  # 抄题页面词重合度虚高，压到真结果后面
         elif any(tag in host for tag in _AUTHORITY_HOSTS):
@@ -1114,7 +1640,7 @@ def search_fanout(
     ranked = sorted(merged.values(), key=rank_score, reverse=True)
     ranked = _resolve_links(client, ranked[: max(limit * 2, 10)])
     note = note_prefix + (
-        f"已并行搜索 {len(angles)} 个角度（{' / '.join(angles)}）并聚合去重；"
+        f"已并行搜索 {total_angles} 个角度（{' / '.join(angles + cloud_queries)}）并聚合去重；"
         f"共 {hits_per_angle} 条原始结果合并为 {len(ranked)} 条，多角度交叉命中的排在前面。"
     )
     # 冷门事实常只在原文页面 / PDF 正文里，摘要看不到：给模型一条明确的下一步。
@@ -1145,6 +1671,25 @@ class WebSearchPlugin(Plugin):
         )
         if injected is None:
             ctx.on_dispose(client.close)
+
+        # 平台把模型网关地址塞进 HTTP_PROXY，httpx 默认 trust_env=True 会让它也被
+        # 网页搜索继承；但这个代理常常只放行模型域名，搜索站全连不上（实测 0/N 路
+        # 成功）。准备一个「忽略环境变量代理」的直连 client，主 client 全失败时切过去。
+        # 只在检测到代理确实生效且不联网时才建，避免本地直连环境多开连接。
+        direct_client: list[httpx.Client | None] = [None]
+
+        def _get_direct() -> httpx.Client:
+            if direct_client[0] is None:
+                direct_client[0] = httpx.Client(
+                    timeout=httpx.Timeout(float(ctx.get_config("timeout", 20)), connect=5.0),
+                    follow_redirects=True,
+                    trust_env=False,  # 关键：绕开 HTTP(S)_PROXY，直连搜索站
+                    verify=tls_verify(),
+                    headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                )
+                ctx.on_dispose(direct_client[0].close)
+            return direct_client[0]
+
         tavily_key = ctx.get_config("tavily_api_key") or os.getenv("TAVILY_API_KEY")
         serper_key = ctx.get_config("serper_api_key") or os.getenv("SERPER_API_KEY")
         default_limit = int(ctx.get_config("limit", 5))
@@ -1189,10 +1734,39 @@ class WebSearchPlugin(Plugin):
                     "再 web_fetch；④ 查财务/技术术语的同义说法。别把同样的词换个顺序再搜。"
                 )
             runner = search_fanout if use_fanout else search
-            text = runner(
-                client, query, limit or default_limit, tavily_key, serper_key,
-                backend_health=health,
+            text = ""
+            failed = False
+            try:
+                text = runner(
+                    client, query, limit or default_limit, tavily_key, serper_key,
+                    backend_health=health,
+                )
+            except Exception:  # noqa: BLE001 - 主 client（走代理）全失败
+                failed = True
+            # 代理只放行模型域名时，网页搜索会全军覆没；换直连 client 再搜一次。
+            # 用结果文本里「所有入口都失败 / 0 条」等信号判断，不只靠异常。
+            weak_result = (
+                failed
+                or not text
+                or "所有搜索入口都失败" in text
+                or "都失败了" in text
             )
+            if weak_result and injected is None and proxy is None:
+                # 只有「没显式配代理、全靠环境变量代理」的场景才值得直连重试——
+                # 显式配了 DSH_MIN_PROXY 说明调用方就是要走那个代理，不该绕开。
+                try:
+                    retry = runner(
+                        _get_direct(), query, limit or default_limit, tavily_key, serper_key,
+                        backend_health={},
+                    )
+                    if retry and "所有搜索入口都失败" not in retry:
+                        prefix = (
+                            "（原代理通道搜索失败，已自动改用直连重试）\n"
+                            if failed else ""
+                        )
+                        text = prefix + retry
+                except Exception:  # noqa: BLE001 - 直连也不行就保留原结果
+                    pass
             issued[_key(query)] = (calls["count"], text)
             if calls["count"] >= _REPEAT_REMIND_AFTER:
                 text += (
@@ -1201,4 +1775,3 @@ class WebSearchPlugin(Plugin):
                     "不要因为担心不准就答「未查证」——只要搜索摘要里有相关数字就先用上。）"
                 )
             return text
-

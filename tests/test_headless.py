@@ -85,6 +85,42 @@ def test_model_from_key_tolerates_garbage():
     assert headless.model_from_key(None) is None
 
 
+def test_model_from_key_reads_preflight_key():
+    """预检 key 带 pf_ 头，不剥离会解出乱码、回退到错误模型名。"""
+    raw = base64.urlsafe_b64encode(
+        b"preflight:W7DK33EMCFWPAMWX2P4Y4FPSRD:image-001:481:1797469389:deepseek-v4.1-flash"
+    ).decode("ascii").rstrip("=")
+    token = "pf_" + raw + ".sig"
+
+    assert headless.model_from_key(token) == "deepseek-v4.1-flash"
+    assert headless._is_preflight_key(token) is True
+
+
+def test_formal_key_is_not_preflight_even_with_simple_question():
+    """正式题 key 加「你好」这种题面，也绝不能走预检快速通道。"""
+    token = _token("model:run_abc:ws-773B4C:223:1796871802:deepseek-v4.1-flash")
+
+    assert headless._is_preflight_key(token) is False
+    assert headless._is_formal_platform_key(token) is True
+
+
+def test_build_trace_keeps_standalone_tool_records():
+    """新核心直接执行工具，没有 assistant.tool_calls；证据也必须写进 trace。"""
+    session = Session(system_prompt="")
+    session.add_user("查一下答案")
+    session.add_assistant(
+        "",
+        [{"id": "search_0", "type": "function",
+          "function": {"name": "web_search", "arguments": "{}"}}],
+    )
+    session.add_tool("search_0", "搜索后端: test，命中 3 条 URL")
+
+    records = headless.build_trace(session, answer="42")
+
+    assert any(r.get("role") == "tool" and r.get("name") == "web_search"
+               and "命中 3 条" in r.get("result", "") for r in records)
+
+
 def test_main_prints_only_answer_for_benchmark_argv(capsys):
     code = headless.main(["--baseurl", "https://x.invalid/v1", "--key", "abc", "prompt", "你好", "-p", "minimal", "--offline"])
 
@@ -259,11 +295,15 @@ def test_positive_float_zero_or_empty_means_unlimited(raw):
 
 
 def test_parse_benchmark_style_argv_defaults():
-    """平台只传 baseurl/key/prompt，其余用默认值：步数 12、时间预算 110 秒。"""
+    """平台只传 baseurl/key/prompt，其余用默认值：步数 12、循环预算 35 秒。
+
+    35 秒是「工具循环」预算，不含附件读图与收尾模型调用；两者加上去才对齐
+    平台预检 60 秒的硬窗口（正式题限时 180 秒，余量充足）。
+    """
     options = headless.parse_argv(["--baseurl", "https://x/v1", "--key", "k", "prompt", "问题"])
 
     assert options["max_steps"] == 12
-    assert options["budget"] == 110.0
+    assert options["budget"] == 35.0
 
 
 def test_parse_accepts_budget_flag():

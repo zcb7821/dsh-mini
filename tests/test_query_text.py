@@ -130,6 +130,24 @@ def test_dedupe_queries_keeps_distinct_angles_only():
     assert flags == [True, False, False, True]
 
 
+# ------------------------------------------------------- 检索算子保留
+def test_clean_query_keeps_site_operator_intact():
+    """``site:`` 的冒号是语法：清洗后必须仍是 ``site:域名``，不能被拆成两个词。"""
+    from dsh_mini.core.text import clean_query
+
+    out = clean_query("site:cs.njupt.edu.cn 方旭明 青年博士论坛 预告")
+    assert "site:cs.njupt.edu.cn" in out, out
+    assert "site cs.njupt.edu.cn" not in out, out
+
+
+def test_clean_query_keeps_other_search_operators():
+    """filetype / intitle 等算子同理，别被标点清洗吃掉。"""
+    from dsh_mini.core.text import clean_query
+
+    out = clean_query("南京邮电大学 filetype:pdf 学术报告")
+    assert "filetype:pdf" in out, out
+
+
 def test_dedupe_queries_enforces_limit():
     """超过上限的查询即使不重复也被拦，防止一轮几十次搜索。"""
     from dsh_mini.core.text import dedupe_queries

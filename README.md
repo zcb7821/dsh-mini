@@ -516,7 +516,7 @@ dsh-mini call web_images '{"query":"GTA6 上 dlss5 效果图链接","limit":5}' 
 ## 测试
 
 ```bash
-python -m pytest -q     # 118 passed
+python -m pytest -q     # 339 passed
 ```
 
 覆盖点：插件装载 / 依赖检查 / 幂等 / 逆序卸载、工具注册与异常包装、agent 循环与事件、
@@ -537,3 +537,28 @@ CLI 参数来源（标准输入 GBK 兜底 / `@文件`）。
   属于本项目范围外，未实现。
 - 离线模型 `OfflineModel` 是规则模拟，只用于演示链路，不做语义理解。
 
+
+## 通用研究题增强（Final2024 等）
+
+在最小内核之上补齐了面向随机多跳事实研究题的通用能力：
+
+- `agent_loop`：原生 function calling 的多轮循环，带证据账本、检索去重、工具并行、
+  动态时间预算、工具执行上限与两路低温收尾采样；模型调用超时/重试按剩余预算自适应。
+- `web_search`：Tavily / SearXNG / 中文搜索引擎的 fan-out 聚合；英文多词专名自动加引号、
+  去除模型猜测的近年份；多引擎互补（付费角度 + 免费 SearXNG/本地维基角度）。
+- `local_wiki`：可选的本地英文/中文维基 2024 快照 FTS5 全文索引；Wikipedia URL 的
+  `web_fetch` 会优先读本地快照。索引路径可用 `DSH_WIKI_DB` / `DSH_WIKI_ZH_DB` 覆盖。
+- `web_fetch`：支持 HTML / PDF / JSON API（DbNomics 等时间序列自动压成紧凑表格）；
+  反爬或动态页可用本机无头浏览器或自托管 Firecrawl 兜底。
+- `econ_series` 工具：按指标、国家和起止年份查询 IMF WEO 等宏观时间序列，输出原始值
+  与百分比变化排序；适合「哪个国家增幅最高 / 最低」这类必须真正计算的数据题。
+- 系统提示词内置多跳锚点分解、数值必须计算、AI 摘要须回原文核对等通用规则。
+
+可选环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `TAVILY_API_KEY` | Tavily 搜索后端（无 key 时自动跳过） |
+| `FIRECRAWL_BASE_URL` | 自托管 Firecrawl 地址（如 `http://127.0.0.1:3002`） |
+| `DSH_WIKI_DB` / `DSH_WIKI_ZH_DB` | 本地英文 / 中文维基 SQLite 路径 |
+| `DSH_AGENT_DUMP` | 单题运行 dump 目录（调试用） |

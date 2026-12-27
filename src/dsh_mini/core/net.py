@@ -29,7 +29,8 @@ from typing import Mapping, MutableMapping, Optional
 from urllib.parse import urlsplit
 
 __all__ = [
-    "CA_ENV_ALIASES", "PROXY_ENV_NAMES", "inherit_tls_env", "proxy_in_use", "tls_verify",
+    "CA_ENV_ALIASES", "PROXY_ENV_NAMES", "inherit_tls_env", "proxy_in_use",
+    "proxy_url_for_model", "tls_verify",
 ]
 
 
@@ -80,16 +81,30 @@ def inherit_tls_env(env: Optional[MutableMapping[str, str]] = None) -> Optional[
     return None
 
 
-def proxy_in_use(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """当前生效的代理地址，凭据打码——只给日志和自测用。"""
+def proxy_url_for_model(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """返回未打码的代理 URL，给模型客户端显式 ``proxy=`` 用。
+
+    正常路径让 httpx 自己读环境变量即可，不用这个函数。预检兜底路径需要
+    **强制**把请求塞进平台代理：哪怕 ``NO_PROXY`` 把模型域名列进去了也不能
+    绕开，否则平台代理看不到请求，就会报「未验证模型链路」。凭据只出现在
+    内存里的 httpx 客户端配置，不写日志、不写轨迹。
+    """
     environ: Mapping[str, str] = os.environ if env is None else env
     for name in PROXY_ENV_NAMES:
         value = (environ.get(name) or "").strip()
-        if not value:
-            continue
-        parts = urlsplit(value if "://" in value else f"http://{value}")
-        host = parts.hostname or ""
-        port = f":{parts.port}" if parts.port else ""
-        secret = "***@" if (parts.username or parts.password) else ""
-        return f"{parts.scheme}://{secret}{host}{port}"
+        if value:
+            return value
     return None
+
+
+def proxy_in_use(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """当前生效的代理地址，凭据打码——只给日志和自测用。"""
+    environ: Mapping[str, str] = os.environ if env is None else env
+    url = proxy_url_for_model(environ)
+    if not url:
+        return None
+    parts = urlsplit(url if "://" in url else f"http://{url}")
+    host = parts.hostname or ""
+    port = f":{parts.port}" if parts.port else ""
+    secret = "***@" if (parts.username or parts.password) else ""
+    return f"{parts.scheme}://{secret}{host}{port}"

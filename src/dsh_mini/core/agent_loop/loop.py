@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
@@ -24,7 +27,7 @@ from ..llm import LLMError
 from ..scope import AgentScope, ScopeExceeded
 from ..session.ref import SessionRef
 from ..session.request_header import RequestHeader
-from ..text import dedupe_queries, is_research_tool, looks_like_giveup, requests_tool_use
+from ..text import dedupe_queries, is_research_tool, requests_tool_use
 from ..tools.base import ToolResult
 
 if TYPE_CHECKING:  # 仅类型标注；运行时导入会形成 agent ↔ agent_loop 循环
@@ -45,13 +48,15 @@ FINAL_GUIDANCE = (
 #: 证据账本注入的消息前缀。用固定前缀识别旧注入，保证上下文里始终只有一份最新账本。
 _LEDGER_PREFIX = "【证据账本·本轮搜索里真实出现过的候选数字 / 专名】"
 
-#: 「零工具放弃」守卫的提醒语。题面明明要求调用工具、模型却一次没调就说「没收到
-#: 图片 / 无法确认」时注入一次，把它拉回工具循环。只提醒一次，避免死循环。
+#: 「零工具直接作答」守卫的提醒语。题面明明要求调用工具、模型却一次没调就给答案
+#: （无论是甩「没收到 / 无法确认」，还是凭印象编一个具体数字 / 日期）时注入一次，
+#: 把它拉回工具循环。只提醒一次，避免死循环。
 _GIVEUP_NUDGE = (
     "（重要：你还没有调用任何工具，但题面明确要求先检索 / 抓取再作答。）"
-    "请不要在没查过的情况下就回答「没收到 / 无法确认 / 请提供信息」。"
+    "请不要在没查过的情况下就直接给出答案——无论是「没收到 / 无法确认 / 请提供信息」，"
+    "还是凭印象写一个具体数字或日期，都属于未查证作答，判分为 0。"
     "现在立刻调用 web_search 搜索题面里的专有名词和关键线索，"
-    "必要时用 web_fetch 打开搜到的页面，基于真实结果作答；"
+    "必要时用 web_fetch 打开搜到的页面，基于真实返回结果作答；"
     "即使附件没读到，题面里的专有名词也足以检索出答案。"
 )
 
@@ -113,6 +118,8 @@ def run_loop(agent: "Agent", user_text: str) -> str:
     #: 把模型拉回工具循环；提醒只做一次，避免它反复拒答造成死循环。
     tool_calls_made = 0
     giveup_nudged = False
+    empty_retries = 0
+    skipped_only_streak = 0
     # 每题独立：清空跨轮的去重状态与证据账本（同一道题内多轮检索才共享）
     if hasattr(agent, "seen_queries"):
         agent.seen_queries.clear()
@@ -123,6 +130,10 @@ def run_loop(agent: "Agent", user_text: str) -> str:
     if hasattr(agent, "evidence_clues"):
         agent.evidence_clues = []
     agent.current_question = text
+    try:
+        agent.last_scope = scope
+    except Exception:  # noqa: BLE001
+        pass
 
     while True:
         if agent.budget_seconds is not None and scope.elapsed_ms >= agent.budget_seconds * 1000:
@@ -143,11 +154,35 @@ def run_loop(agent: "Agent", user_text: str) -> str:
         scope.emit(REQUEST, **header.as_dict())
 
         try:
-            response = agent.model.chat(messages, tools=agent.tools.schemas() or None)
+            call_kwargs: dict[str, object] = {"temperature": 0.2, "max_tokens": 8192}
+            if agent.budget_seconds is not None:
+                remaining = max(0.0, agent.budget_seconds - scope.elapsed_ms / 1000.0)
+                if remaining <= 8.0:
+                    return _final_answer(
+                        agent, scope, reason=f"时间预算（{agent.budget_seconds:.0f} 秒）所剩无几"
+                    )
+                attempt_budget = max(5.0, remaining - 5.0)
+                if attempt_budget >= 55.0:
+                    # 两次尝试都能装进本回合剩余预算时才允许重试；否则单次
+                    # 快速返回，避免重试把 180s 平台窗口直接烧穿。
+                    call_kwargs["timeout"] = min(35.0, attempt_budget / 2.0)
+                    call_kwargs["retries"] = 1
+                else:
+                    call_kwargs["timeout"] = min(45.0, attempt_budget)
+                    call_kwargs["retries"] = 0
+            try:
+                response = agent.model.chat(
+                    messages, tools=agent.tools.schemas() or None, **call_kwargs
+                )
+            except TypeError:
+                response = agent.model.chat(messages, tools=agent.tools.schemas() or None)
         except LLMError as exc:
             message = f"模型调用失败：{exc}"
             scope.emit(ERROR, content=message, step=step)
-            return message
+            # 已经查到的证据不要浪费：整题超时前先用已有上下文收尾。
+            return _final_answer(
+                agent, scope, reason=f"模型调用失败（{exc}），基于已有证据收尾"
+            )
 
         session.add_assistant(
             response.content,
@@ -158,19 +193,32 @@ def run_loop(agent: "Agent", user_text: str) -> str:
             scope.emit(ASSISTANT, content=response.content, step=step)
 
         if not response.tool_calls:
-            answer = response.content or "（模型返回了空内容）"
-            # 零工具放弃守卫：题面点名要用工具，模型却一次没调就甩「没收到 / 无法确认」。
-            # 这类回答必然 0 分，拦一次把它拉回工具循环；只拦一次，防死循环。
+            answer = (response.content or "").strip()
+            if not answer and empty_retries < 2:
+                # 网关偶发空 content（上下文太长 / 临时抖动）：不要把
+                # 「（模型返回了空内容）」直接交卷，补一句提醒再问一次。
+                empty_retries += 1
+                session.add_user(
+                    "（上一条回复为空。请基于上面的工具结果直接给出最终答案；"
+                    "如果还缺关键线索，就继续调用 web_search / web_fetch 检索。）"
+                )
+                continue
+            answer = answer or "（模型返回了空内容）"
+            # 零工具直接作答守卫：题面点名要用工具，模型却一次检索工具都没调就给答案。
+            # 两种情况都判 0，拦一次拉回工具循环：
+            #   ① 甩「没收到 / 无法确认 / 请提供信息」这类放弃措辞（looks_like_giveup）；
+            #   ② 凭印象编一个具体数字 / 日期（如「先数图再查 RFC」题没查就答 1969-10-15）——
+            #      这类回答不像放弃，旧守卫漏掉了，故只要「题面要求用工具 + 零检索调用」就拦。
+            # 只拦一次，防死循环；调过任何真检索工具后不再拦。
             if (
                 getattr(agent, "retry_giveup", False)
                 and not giveup_nudged
                 and tool_calls_made == 0
-                and looks_like_giveup(answer)
                 and requests_tool_use(text)
             ):
                 giveup_nudged = True
                 session.add_user(_GIVEUP_NUDGE)
-                scope.emit(ASSISTANT, content="（零工具放弃，已注入检索提醒）", step=step)
+                scope.emit(ASSISTANT, content="（零工具直接作答，已注入检索提醒）", step=step)
                 continue
             session.trim()
             scope.emit(FINAL, content=answer, steps=step, elapsed_ms=scope.elapsed_ms)
@@ -189,7 +237,11 @@ def run_loop(agent: "Agent", user_text: str) -> str:
         for call in calls:
             scope.emit(TOOL_CALL, id=call.id, name=call.name, arguments=call.arguments, step=step)
 
-        for call, result in zip(calls, _execute_calls(agent, calls)):
+        call_results = _execute_calls(agent, calls)
+        all_skipped = bool(call_results) and all(
+            "已合并跳过" in str(getattr(result, "content", "")) for result in call_results
+        )
+        for call, result in zip(calls, call_results):
             content = agent.truncate_tool_output(result.content)
             scope.emit(
                 TOOL_RESULT,
@@ -206,6 +258,15 @@ def run_loop(agent: "Agent", user_text: str) -> str:
                 agent.remember_evidence(content)
 
         session.trim()
+
+        # 模型连续两三步都在重复已被去重跳过的查询：不要再让它空转到步数上限，
+        # 直接带着已有证据收尾，避免最终答案被「最大步数」错误信息吞掉。
+        if all_skipped:
+            skipped_only_streak += 1
+            if skipped_only_streak >= 2:
+                return _final_answer(agent, scope, reason="多轮检索均为重复查询，已无新证据")
+        else:
+            skipped_only_streak = 0
 
 
 #: 一轮里最多并行几个工具。搜索 / 抓取都是纯 I/O，并发跑一轮能省掉一半以上等待时间
@@ -299,16 +360,49 @@ def _execute_calls(agent: "Agent", calls: list) -> list:
     todo = [i for i in range(len(calls)) if i not in skip]
     results: dict[int, ToolResult] = {}
     if todo:
-        def run(i: int) -> tuple[int, ToolResult]:
-            call = calls[i]
-            return i, agent.tools.execute(call.name, call.arguments)
+        # 工具执行也必须有墙钟上限：公共搜索索引/网页在平台网络下偶尔会
+        # 长时间挂起，若无上限会把整题 180s 窗口烧穿（实测平台正式跑两题
+        # 都因此在 180s 被 runner 杀掉）。用 daemon 线程 + 队列，最多等
+        # 25s（或给收尾留出余量），超时的调用回灌占位错误后继续。
+        tool_timeout = 25.0
+        try:
+            last_scope = getattr(agent, "last_scope", None)
+            if agent.budget_seconds is not None and last_scope is not None:
+                remain = agent.budget_seconds - last_scope.elapsed_ms / 1000.0 - 8.0
+                tool_timeout = max(5.0, min(tool_timeout, remain))
+        except Exception:  # noqa: BLE001
+            pass
+        done_q: queue.Queue[tuple[int, ToolResult]] = queue.Queue()
 
-        if len(todo) == 1:
-            results[todo[0]] = run(todo[0])[1]
-        else:
-            with ThreadPoolExecutor(max_workers=min(len(todo), _MAX_PARALLEL_TOOLS)) as pool:
-                for i, result in pool.map(run, todo):
-                    results[i] = result
+        def run(i: int) -> None:
+            call = calls[i]
+            try:
+                done_q.put((i, agent.tools.execute(call.name, call.arguments)))
+            except Exception as exc:  # noqa: BLE001
+                done_q.put((i, ToolResult(False, f"工具执行异常：{exc}", getattr(call, "name", ""), 0)))
+
+        for i in todo:
+            threading.Thread(target=run, args=(i,), daemon=True).start()
+        deadline = time.monotonic() + tool_timeout
+        pending = len(todo)
+        while pending > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                i, result = done_q.get(timeout=left)
+            except queue.Empty:
+                break
+            results[i] = result
+            pending -= 1
+        for i in todo:
+            if i not in results:
+                results[i] = ToolResult(
+                    False,
+                    f"工具执行超过 {tool_timeout:.0f} 秒未返回（已跳过，可换更短的查询再试）。",
+                    getattr(calls[i], "name", ""),
+                    0,
+                )
 
     # 只有成功的检索才沉淀到去重历史 / 计入预算；失败的退回，允许后续真正重试。
     any_search_failed = False
@@ -355,11 +449,18 @@ def _final_answer(agent: "Agent", scope: AgentScope, reason: str) -> str:
     def call(temperature: float) -> str:
         # 不传 tools，逼它收尾；温度逐个传，假模型无此参数则降级。
         try:
-            response = agent.model.chat(messages, temperature=temperature)
+            response = agent.model.chat(
+                messages, temperature=temperature, timeout=60.0, retries=0, max_tokens=8192
+            )
         except TypeError:
-            response = agent.model.chat(messages)
+            try:
+                response = agent.model.chat(messages, temperature=temperature)
+            except TypeError:
+                response = agent.model.chat(messages)
         return (response.content or "").strip()
 
+    answer = ""
+    error_note = ""
     try:
         if getattr(agent, "parallel_final", False):
             # 评测路径：并发两次不同温度采样，取覆盖账本候选最多的一份。
@@ -383,12 +484,43 @@ def _final_answer(agent: "Agent", scope: AgentScope, reason: str) -> str:
         else:
             answer = call(0.1)
     except LLMError as exc:
-        message = f"{reason}，且收尾请求失败：{exc}"
-        scope.emit(ERROR, content=message)
-        return message
+        error_note = str(exc)
+
+    compact_deadline_ms = (
+        (agent.budget_seconds or 0.0) * 1000.0 + 30_000.0
+        if agent.budget_seconds is not None
+        else 105_000.0
+    )
+    if not answer and scope.elapsed_ms < compact_deadline_ms:
+        # 长对话到达预算/步数上限时，全量上下文收尾偶尔返回空 content（网关
+        # 超时/上下文过长）。再用「题面 + 证据账本/线索」的短消息试一次，
+        # 不要把已经查到的证据丢掉、只交回「最大工具调用步数」错误信息。
+        try:
+            compact_parts = [f"题目：{getattr(agent, 'current_question', '')}"]
+            ledger = getattr(agent, "evidence_ledger", []) or []
+            clues = getattr(agent, "evidence_clues", []) or []
+            if ledger:
+                compact_parts.append("从工具结果抽出的候选数字/专名（按题面条件选）：\n" + " | ".join(ledger[-40:]))
+            if clues:
+                compact_parts.append("相关原文线索句：\n" + "\n".join(f"- {s}" for s in clues[-10:]))
+            compact_parts.append("请直接给出最可能的最终答案（只输出答案本身，不超过 80 字）。")
+            compact_messages = [
+                {"role": "system", "content": "你是严谨的研究助理，只基于给定线索给出最可能的最终答案。"},
+                {"role": "user", "content": "\n\n".join(compact_parts)[:12000]},
+            ]
+            try:
+                response = agent.model.chat(
+                    compact_messages, temperature=0.1, timeout=30.0, retries=0, max_tokens=2048
+                )
+            except TypeError:
+                response = agent.model.chat(compact_messages, temperature=0.1)
+            answer = (getattr(response, "content", "") or "").strip()
+        except Exception:  # noqa: BLE001 - 兜底失败才返回错误说明
+            answer = ""
 
     if not answer:
-        message = f"{reason}，模型没有给出内容。"
+        detail = f"：{error_note}" if error_note else "，模型没有给出内容。"
+        message = f"{reason}{detail}"
         scope.emit(ERROR, content=message)
         return message
 

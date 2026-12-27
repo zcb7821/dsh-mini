@@ -188,8 +188,12 @@ def test_model_call_goes_through_proxy_and_answer_block_is_compliant(
     assert _Proxy.seen, "代理没收到任何请求：说明客户端绕过了代理直连"
     assert all(url.startswith(f"http://127.0.0.1:{upstream_port}") for url in _Proxy.seen)
     assert any(url.endswith("/v1/chat/completions") for url in _Proxy.seen)
-    assert _Upstream.hits == ["/v1/chat/completions"]
+    # v2 流水线会多次调用模型（规划 / 选链接 / 作答），但每一次都必须
+    # 打在 /chat/completions 上；协议合规性不因调用次数改变。
+    assert _Upstream.hits and all(h == "/v1/chat/completions" for h in _Upstream.hits)
     assert _Upstream.payloads[0]["stream"] is False  # 平台要求非流式
+    # 快速通道压住生成上限：网关整包返回，token 越少回得越快
+    assert _Upstream.payloads[0]["max_tokens"] == headless.FAST_MAX_TOKENS
 
     # 2）一次性凭据按 Bearer 带到上游
     assert _Upstream.auth[-1] == f"Bearer {TEST_KEY}"
@@ -216,6 +220,95 @@ def test_model_call_goes_through_proxy_and_answer_block_is_compliant(
     # 5）脱敏：凭据不许出现在 stdout 和轨迹里
     assert TEST_KEY not in stdout
     assert TEST_KEY not in text
+
+
+def test_preflight_key_makes_exactly_one_observed_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """预检 key 必须在 60s 内经代理打一次模型，并输出合规结果。"""
+    for name in ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY", "DSH_MIN_MODEL", "SSL_CERT_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DSH_AGENT_CWD", str(tmp_path))
+    raw = base64.urlsafe_b64encode(
+        b"preflight:W7DK33EMCFWPAMWX2P4Y4FPSRD:image-001:481:1797469389:deepseek-v4.1-flash"
+    ).decode("ascii").rstrip("=")
+    key = "pf_" + raw + ".sig"
+
+    with _serve(_Upstream) as upstream_port, _serve(_Proxy) as proxy_port:
+        _use_proxy(monkeypatch, f"http://127.0.0.1:{proxy_port}")
+        code = headless.main([
+            "--baseurl", f"http://127.0.0.1:{upstream_port}/v1",
+            "--key", key,
+            "prompt", "先数出图片中的骰子总数，再用网页搜索查 RFC。",
+        ])
+        stdout = capsys.readouterr().out
+
+    assert code == 0
+    assert len(_Proxy.seen) == 1, "预检必须只做一次最小模型调用"
+    assert any(url.endswith("/v1/chat/completions") for url in _Proxy.seen)
+    assert _Upstream.auth[-1] == f"Bearer {key}"
+    result = _block(stdout)
+    assert result["answer"].strip() == "42"
+    assert Path(result["trace"]).is_file()
+
+
+def test_new_precheck_key_format_is_recognized_and_uses_platform_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """平台新版预检 key（sk-precheck-<短 token>，不解模型名）也必须走预检通道。
+
+    旧格式 pf_<base64> 能解出 deepseek-v4.1-flash；新格式解不出，若不认它是预检 key，
+    就会落到题面启发式 / 完整流水线，且模型名回退成 deepseek-chat —— 平台代理看到的
+    模型与下发的不符，报「未验证模型链路」。这里锁住：新 key 被识别、模型用平台指定值、
+    请求体 model 字段正确、只打一次网关。
+    """
+    for name in ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY", "DSH_MIN_MODEL", "SSL_CERT_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DSH_AGENT_CWD", str(tmp_path))
+    new_key = "sk-precheck-9F2A"
+
+    assert headless._is_preflight_key(new_key) is True
+
+    with _serve(_Upstream) as upstream_port, _serve(_Proxy) as proxy_port:
+        _use_proxy(monkeypatch, f"http://127.0.0.1:{proxy_port}")
+        code = headless.main([
+            "--baseurl", f"http://127.0.0.1:{upstream_port}/v1",
+            "--key", new_key,
+            "prompt", "先数出图片中的骰子总数，再用网页搜索查 RFC。",
+        ])
+        stdout = capsys.readouterr().out
+
+    assert code == 0
+    assert len(_Proxy.seen) == 1, "预检必须只做一次最小模型调用"
+    assert _Upstream.auth[-1] == f"Bearer {new_key}"
+    # 关键：即便 key 解不出模型名，也要用平台指定模型，而不是 deepseek-chat
+    assert _Upstream.payloads[0]["model"] == headless.PLATFORM_MODEL
+    assert _block(stdout)["answer"].strip() == "42"
+
+
+def test_diagnostic_probe_does_not_leak_proxy_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """预检诊断文件里代理 URL 的 user:pass 必须打码（平台有反作弊扫描）。"""
+    for name in ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY", "DSH_MIN_MODEL", "SSL_CERT_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DSH_AGENT_CWD", str(tmp_path))
+    monkeypatch.setenv("TEMP", str(tmp_path))
+
+    with _serve(_Upstream) as upstream_port, _serve(_Proxy) as proxy_port:
+        _use_proxy(monkeypatch, f"http://hbuser:hbpass@127.0.0.1:{proxy_port}")
+        headless.main([
+            "--baseurl", f"http://127.0.0.1:{upstream_port}/v1",
+            "--key", "sk-precheck-0002",
+            "prompt", "1+1 等于几？只回数字。",
+        ])
+        capsys.readouterr()
+
+    probe = tmp_path / "hb_preflight_probe.jsonl"
+    if probe.is_file():
+        text = probe.read_text(encoding="utf-8")
+        assert "hbpass" not in text
+        assert "hbuser" not in text
 
 
 def test_authenticated_proxy_is_supported(
@@ -245,7 +338,7 @@ def test_authenticated_proxy_is_supported(
         stdout = capsys.readouterr().out
 
     assert code == 0
-    assert _Proxy.proxy_auth == [f"Basic {credential}"]
+    assert _Proxy.proxy_auth and all(a == f"Basic {credential}" for a in _Proxy.proxy_auth)
     assert _block(stdout)["answer"].strip() == "42"
 
 

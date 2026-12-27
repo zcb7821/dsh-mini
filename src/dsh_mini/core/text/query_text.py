@@ -124,6 +124,15 @@ def clean_query(text: str) -> str:
         protected.append(match.group(0))
         return f"\x00{len(protected) - 1}\x00"
 
+    # 检索算子（``site:zhihu.com`` / ``filetype:pdf`` / ``intitle:…``）里的冒号是语法：
+    # 被当标点删成「site zhihu.com」后，搜索引擎就不再把它当限定词，fan-out 里所有
+    # site: 角度都会退化成普通词组合，白搜一轮。整段保下来 —— 必须排在下面那条
+    # 「词内点号」保护之前，否则域名里的点先被换成占位符，算子就只剩半截。
+    out = re.sub(
+        r"(?i)\b(?:site|inurl|intitle|filetype|ext):[^\s,，。；、;）)】\]]+",
+        _protect,
+        out,
+    )
     out = re.sub(r"(?<=[A-Za-z0-9])[.\-_](?=[A-Za-z0-9])", _protect, out)
     for noise in _NOISE:  # 已按长度排序：长壳子先删
         out = out.replace(noise, " ")
@@ -569,6 +578,46 @@ def query_similarity(a: str, b: str) -> float:
     )
 
 
+#: 多跳题的关键增量线索：一个查询若带了历史查询里从没出现过的「具名实体」
+#: （人名 ID、英文整词、数字、含数字/下划线的标识符），它就不是「换说法」，
+#: 而是换了一个真正的新检索对象 —— 必须真正执行，不能被去重误杀。
+#: 实词的判据刻意偏严：只认高辨识度的实体，不认「回答数量统计」这类属性描述换说法。
+_ENTITY_TOKEN = re.compile(r"[a-zA-Z][a-zA-Z0-9._+-]{1,}|[0-9]+(?:[.,][0-9]+)*|[\u4e00-\u9fff]{3,}")
+
+#: 属性 / 疑问 / 动作类片段：出现在一段中文里就说明它是「换说法问属性」而不是新实体。
+#: 这些词只用于把中文串从「新实体豁免」里剔除，不进入任何检索逻辑。
+#: 注意：「提出者 / 学历 / 毕业 / 大学」这类**多跳题的目标属性词**刻意不收 ——
+#: 它们是第二跳真正要查的东西，收进来会把多跳答案的第二跳误杀。
+_ATTRIBUTE_WORDS = (
+    "几个", "多少", "数量", "怎么", "怎样", "为何", "为什么", "是谁", "哪个", "哪些",
+    "回答", "问题", "统计", "排名", "介绍", "简介", "信息", "资料", "情况",
+    "原文", "全文", "摘要", "出处", "来源", "是什么", "什么意思", "含义",
+)
+
+
+def _novel_entities(query: str, kept: list[str]) -> set[str]:
+    """返回 query 里那些「所有历史查询都没出现过」的高辨识度实体词。
+
+    中文只取长度 ≥3 的连续汉字串（如「刺猬」「邵艾伦」），且要求它在历史查询的
+    原文里逐字都没出现过 —— 避免「回答数量统计」这种「属性词换说法」被当成新实体。
+    同时剔除含属性 / 疑问 / 动作词的中文串（「回答了几个问题」「回答数量统计」），
+    它们只是换种问法，不是新检索对象。英文 / 数字 / 标识符走词元集合差集即可。
+    """
+    seen = " ".join(kept).lower()
+    # 英文整词 / 数字 / 标识符：词元级差集
+    ascii_tokens = set(re.findall(r"[a-z0-9][a-z0-9._+-]{1,}", (query or "").lower()))
+    novel = {t for t in ascii_tokens if t not in seen}
+    # 中文：只认 ≥3 字的连续汉字串，且该串在历史原文里逐字没出现过
+    for run in re.findall(r"[\u4e00-\u9fff]{3,}", query or ""):
+        low = run.lower()
+        if low in seen:
+            continue
+        if any(word in run for word in _ATTRIBUTE_WORDS):
+            continue  # 属性 / 疑问 / 动作描述，不是具名实体
+        novel.add(run)
+    return novel
+
+
 def dedupe_queries(queries: list[str], *, similarity_threshold: float = 0.55,
                    max_queries: int = 6, prior: list[str] | None = None) -> list[bool]:
     """对多条检索词去重 + 限流，返回每条输入是否保留的布尔标志。
@@ -579,6 +628,11 @@ def dedupe_queries(queries: list[str], *, similarity_threshold: float = 0.55,
     （历史已执行过的查询）或本轮任一已保留查询的相似度 ≥ 阈值，或本轮已保留数量
     达到 ``max_queries``，则该条判为重复返回 False；否则保留返回 True。
 
+    关键例外（多跳答案保护）：一条查询若带了历史查询从没出现过的「具名实体」
+    （人名 ID / 英文整词 / 数字 / ≥3 字的新中文实词，见 :func:`_novel_entities`），
+    它是多跳检索的新对象而非换说法，**强制保留、不判重**——否则「先找提出者再查学历」
+    这类题的第二跳会被公共子串覆盖率误杀，永远搜不到真正的答案。
+
     返回布尔列表而非过滤后的查询，便于调用方把标志对应回原来的 tool_call_id
     （保持 session 的消息一一对应）。``prior`` 让跨轮去重成为可能。
     """
@@ -587,8 +641,12 @@ def dedupe_queries(queries: list[str], *, similarity_threshold: float = 0.55,
     new_kept = 0
     for q in queries:
         q = (q or "").strip()
-        duplicate = any(query_similarity(q, prev) >= similarity_threshold for prev in kept)
-        keep = bool(q) and new_kept < max_queries and not duplicate
+        # 带了全新具名实体的查询直接保留（多跳保护），但仍受单轮上限约束。
+        has_novel = bool(_novel_entities(q, kept))
+        duplicate = has_novel is False and any(
+            query_similarity(q, prev) >= similarity_threshold for prev in kept
+        )
+        keep = bool(q) and new_kept < max_queries and (has_novel or not duplicate)
         flags.append(keep)
         if keep:
             kept.append(q)
